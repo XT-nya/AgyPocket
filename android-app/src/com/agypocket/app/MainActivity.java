@@ -987,7 +987,10 @@ public class MainActivity extends Activity {
                         + "• 双指捏合可缩放 1.0x–3.5x 并跟随移动；点击倍率数字一键居中复位。\n"
                         + "• 支持左/右键按住、带虚线引导的按住拖动、短按/长按连点，以及右下/右上角红色 Esc 急停（自动防卡键）。\n\n"
                         + "4. 三指轻触快捷面板\n"
-                        + "• 在任意界面三指同时轻触屏幕，即可呼出设置面板：随时扫码、切换固定/临时模式、在多台已保存电脑间切换、或开启极致沉浸全屏。"
+                        + "• 在任意界面三指同时轻触屏幕，即可呼出设置面板：随时扫码、切换固定/临时模式、在多台已保存电脑间切换、或开启极致沉浸全屏。\n\n"
+                        + "5. 工作台效率特性（v2.2.0+）\n"
+                        + "• 左侧抽屉支持按项目折叠/展开会话、记住折叠状态、一键全折/全展以及关键词搜索。\n"
+                        + "• 适配 Antigravity v2.39+ 原生 Sidecar --as-user --model，锁屏后台也可原生续聊与原地切换模型。"
         );
         sv.addView(tv);
 
@@ -1107,7 +1110,7 @@ public class MainActivity extends Activity {
         public String getAppInfo() {
             JSONObject obj = new JSONObject();
             try {
-                obj.put("versionName", "2.1.0");
+                obj.put("versionName", "2.2.0");
                 obj.put("deviceName", getDeviceName());
                 obj.put("connectionMode", getConnectionMode());
                 obj.put("serverUrl", getServerUrl());

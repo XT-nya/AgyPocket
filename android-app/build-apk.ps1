@@ -87,7 +87,7 @@ $UnalignedApk = Join-Path $BuildDir "unaligned.apk"
     --manifest (Join-Path $ProjectDir "AndroidManifest.xml") `
     --java $GenOut `
     --min-sdk-version 24 --target-sdk-version 35 `
-    --version-code 2 --version-name "2.1.0" `
+    --version-code 3 --version-name "2.2.0" `
     $CompiledRes
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed with exit code $LASTEXITCODE" }
 
