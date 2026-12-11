@@ -124,6 +124,9 @@ class BridgeClient:
         rt = self._load_runtime()
         sidecar_running = False
         agentapi_available = False
+        supports_as_user = False
+        supports_send_model = False
+        bridge_version = ""
         detail = ""
 
         if rt:
@@ -132,6 +135,9 @@ class BridgeClient:
                 if health.get("ok"):
                     sidecar_running = True
                     agentapi_available = bool(health.get("agentapi_available", False))
+                    supports_as_user = bool(health.get("supports_as_user", False))
+                    supports_send_model = bool(health.get("supports_send_model", False))
+                    bridge_version = str(health.get("bridge_version") or "1.0.0")
             except Exception as exc:
                 detail = str(exc)
 
@@ -141,13 +147,19 @@ class BridgeClient:
         elif needs_app_restart:
             detail = "插件已安装并启用，请重启电脑端 Antigravity 桌面版以拉起 Sidecar"
         elif sidecar_running:
-            detail = "Antigravity 桌面版 Sidecar 联动在线"
+            if supports_as_user:
+                detail = "Antigravity 桌面版 Sidecar 在线（已启用原生 --as-user 与原地切模型）"
+            else:
+                detail = "Antigravity 桌面版 Sidecar 在线（重新安装插件并重启桌面版可启用原生 --as-user）"
 
         return {
             "plugin_installed": plugin_installed,
             "plugin_enabled": plugin_enabled and sidecar_enabled,
             "sidecar_running": sidecar_running,
             "agentapi_available": agentapi_available,
+            "supports_as_user": supports_as_user,
+            "supports_send_model": supports_send_model,
+            "bridge_version": bridge_version,
             "bound_project_id": bound_project_id,
             "needs_app_restart": needs_app_restart,
             "detail": detail,
@@ -175,12 +187,20 @@ class BridgeClient:
         prompt: str,
         title: str = "",
         project_id: str = "",
+        model: str = "",
+        as_user: bool = True,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"conversation_id": conversation_id, "prompt": prompt}
+        payload: dict[str, Any] = {
+            "conversation_id": conversation_id,
+            "prompt": prompt,
+            "as_user": bool(as_user),
+        }
         if title:
             payload["title"] = title
         if project_id:
             payload["project_id"] = project_id
+        if model:
+            payload["model"] = model
         return await asyncio.to_thread(self._request_sync, "POST", "/send-message", payload, 45.0)
 
     async def get_conversation_metadata(self, conversation_id: str) -> dict[str, Any]:

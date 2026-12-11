@@ -24,7 +24,7 @@ from app.agy.media import (
 from app.agy.sessions import ChatMessage, session_store
 from app.agy.telemetry import read_conversation_telemetry
 
-SYNC_SCHEMA_VERSION = "v3"
+SYNC_SCHEMA_VERSION = "v4"
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 SYSTEM_MESSAGE_RE = re.compile(
     r"<SYSTEM_MESSAGE>\s*(\[Message\](?:(?!</SYSTEM_MESSAGE>).)*?)\s*</SYSTEM_MESSAGE>",
@@ -34,6 +34,7 @@ SYSTEM_SENDER_RE = re.compile(r"\bsender=system\b")
 SYSTEM_HIGH_PRIO_RE = re.compile(r"\bpriority=MESSAGE_PRIORITY_HIGH\b")
 ADDITIONAL_META_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
 SUBFRAC_RE = re.compile(r"(\.\d{6})\d+")
+_TELEMETRY_MODEL_CACHE: dict[str, tuple[tuple[int, int, int, int], str]] = {}
 
 
 def get_default_antigravity_roots() -> list[Path]:
@@ -99,7 +100,45 @@ class LocalConversationIndex:
     root_name: str = ""
 
 
-def _query_summaries_safe(db_path: Path) -> list[dict[str, Any]]:
+def _normalize_project_id(raw: Any) -> str:
+    pid = str(raw or "").strip()
+    if not pid or pid.lower() == "outside-of-project":
+        return ""
+    return pid
+
+
+def _read_cached_model_name(cid: str, conv_db_dir: Path) -> str:
+    db_path = conv_db_dir / f"{cid}.db"
+    if not db_path.is_file():
+        return ""
+    try:
+        st = db_path.stat()
+        wal_path = conv_db_dir / f"{cid}.db-wal"
+        wal_mtime = 0
+        wal_size = 0
+        if wal_path.is_file():
+            wst = wal_path.stat()
+            wal_mtime = wst.st_mtime_ns
+            wal_size = wst.st_size
+        sig = (st.st_mtime_ns, st.st_size, wal_mtime, wal_size)
+    except OSError:
+        return ""
+
+    cache_key = str(db_path)
+    cached = _TELEMETRY_MODEL_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    tel = read_conversation_telemetry(cid, conversations_dir=conv_db_dir)
+    model_name = str(tel.get("model_name") or "") if tel else ""
+    _TELEMETRY_MODEL_CACHE[cache_key] = (sig, model_name)
+    return model_name
+
+
+def _query_summaries_safe(
+    db_path: Path,
+    conversation_id: str | None = None,
+) -> tuple[list[dict[str, Any]], set[str]]:
     con: sqlite3.Connection | None = None
     try:
         con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
@@ -112,18 +151,35 @@ def _query_summaries_safe(db_path: Path) -> list[dict[str, Any]]:
             "workspace_uris",
             "parent_conversation_id",
         ]
-        optional = ["project_id", "status", "not_fully_idle"]
+        optional = ["project_id", "status", "not_fully_idle", "killed"]
         select_cols = [c for c in wanted + optional if c in cols]
         if "conversation_id" not in select_cols:
-            return []
-        rows = con.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries").fetchall()
+            return [], set()
+        if conversation_id:
+            rows = con.execute(
+                f"SELECT {', '.join(select_cols)} FROM conversation_summaries WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchall()
+        else:
+            rows = con.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries").fetchall()
+
+        parent_children: set[str] = set()
+        if not conversation_id:
+            has_parents = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_parents'"
+            ).fetchone()
+            if has_parents:
+                for pr in con.execute("SELECT conversation_id FROM conversation_parents").fetchall():
+                    if pr and pr[0]:
+                        parent_children.add(str(pr[0]).strip())
+
         out: list[dict[str, Any]] = []
         for r in rows:
             item = dict(zip(select_cols, r))
             out.append(item)
-        return out
+        return out, parent_children
     except Exception:
-        return []
+        return [], set()
     finally:
         if con is not None:
             try:
@@ -132,10 +188,13 @@ def _query_summaries_safe(db_path: Path) -> list[dict[str, Any]]:
                 pass
 
 
-def scan_local_antigravity_index(roots: list[Path] | None = None) -> list[LocalConversationIndex]:
+def _scan_local_antigravity_index_with_excluded(
+    roots: list[Path] | None = None,
+) -> tuple[list[LocalConversationIndex], set[str]]:
     """Scan metadata & transcript file stat without reading full transcript bodies."""
     target_roots = roots if roots is not None else get_default_antigravity_roots()
     merged: dict[str, LocalConversationIndex] = {}
+    excluded_ids: set[str] = set()
 
     for root in target_roots:
         if not root.is_dir():
@@ -144,12 +203,20 @@ def scan_local_antigravity_index(roots: list[Path] | None = None) -> list[LocalC
         conv_db_dir = root / "conversations"
         db_path = root / "conversation_summaries.db"
         if db_path.is_file():
-            rows = _query_summaries_safe(db_path)
+            rows, parent_children = _query_summaries_safe(db_path)
+            excluded_ids.update(parent_children)
             for row in rows:
-                if str(row.get("parent_conversation_id") or "").strip():
-                    continue
                 cid = str(row.get("conversation_id") or "").strip()
                 if not cid:
+                    continue
+                if str(row.get("parent_conversation_id") or "").strip():
+                    excluded_ids.add(cid)
+                    continue
+                if int(row.get("killed") or 0) != 0:
+                    excluded_ids.add(cid)
+                    continue
+                if cid in parent_children:
+                    excluded_ids.add(cid)
                     continue
                 logs_dir = root / "brain" / cid / ".system_generated" / "logs"
                 t_path = logs_dir / "transcript.jsonl"
@@ -168,7 +235,7 @@ def scan_local_antigravity_index(roots: list[Path] | None = None) -> list[LocalC
                     str(row.get("status") or ""),
                     row.get("not_fully_idle", 0),
                 )
-                project_id = str(row.get("project_id") or "").strip()
+                project_id = _normalize_project_id(row.get("project_id"))
                 fp = (
                     f"{SYNC_SCHEMA_VERSION}:{t_size}:{t_mtime}:{sc}:{project_id}"
                     if has_t
@@ -178,9 +245,7 @@ def scan_local_antigravity_index(roots: list[Path] | None = None) -> list[LocalC
 
                 active_model = ""
                 if is_app_root and conv_db_dir.is_dir():
-                    tel = read_conversation_telemetry(cid, conversations_dir=conv_db_dir)
-                    if tel and tel.get("model_name"):
-                        active_model = str(tel["model_name"])
+                    active_model = _read_cached_model_name(cid, conv_db_dir)
 
                 entry = LocalConversationIndex(
                     conversation_id=cid,
@@ -209,14 +274,17 @@ def scan_local_antigravity_index(roots: list[Path] | None = None) -> list[LocalC
                     ):
                         merged[cid] = entry
 
-        # Also pick up brain transcripts not yet indexed in sqlite
+        # Pick up brand-new brain transcripts not yet indexed in sqlite,
+        # while strictly skipping known subagents and killed sessions.
         brain_dir = root / "brain"
         if brain_dir.is_dir():
             for t_path in brain_dir.glob("*/.system_generated/logs/transcript.jsonl"):
                 cid = t_path.parents[2].name
-                if cid in merged:
+                if cid in merged or cid in excluded_ids:
                     continue
                 st = t_path.stat()
+                if st.st_size <= 0:
+                    continue
                 f_path = t_path.with_name("transcript_full.jsonl")
                 fp = f"{SYNC_SCHEMA_VERSION}:{st.st_size}:{int(st.st_mtime)}:0"
                 merged[cid] = LocalConversationIndex(
@@ -234,6 +302,12 @@ def scan_local_antigravity_index(roots: list[Path] | None = None) -> list[LocalC
 
     items = list(merged.values())
     items.sort(key=lambda x: x.updated_at, reverse=True)
+    return items, excluded_ids
+
+
+def scan_local_antigravity_index(roots: list[Path] | None = None) -> list[LocalConversationIndex]:
+    """Scan metadata & transcript file stat without reading full transcript bodies."""
+    items, _ = _scan_local_antigravity_index_with_excluded(roots=roots)
     return items
 
 
@@ -515,7 +589,9 @@ def align_local_sessions(
 ) -> dict[str, Any]:
     """Compare lightweight fingerprints against client & server caches without parsing transcripts."""
     fp_map = client_fingerprints or {}
-    local_items = scan_local_antigravity_index(roots=roots)
+    local_items, excluded_ids = _scan_local_antigravity_index_with_excluded(roots=roots)
+    valid_ids = {item.conversation_id for item in local_items}
+    pruned_ids = session_store.prune_local_sessions(valid_ids, excluded_agy_ids=excluded_ids)
 
     out_items: list[dict[str, Any]] = []
     counts = {"total": len(local_items), "new": 0, "needs_update": 0, "up_to_date": 0}
@@ -553,7 +629,7 @@ def align_local_sessions(
             }
         )
 
-    return {"items": out_items, "counts": counts}
+    return {"items": out_items, "counts": counts, "pruned_session_ids": pruned_ids}
 
 
 def pull_local_sessions(
@@ -620,12 +696,98 @@ def get_single_conversation_snapshot(
     conversation_id: str,
     roots: list[Path] | None = None,
 ) -> tuple[LocalConversationIndex | None, list[ChatMessage] | None]:
-    """Read lightweight index & parsed messages for one live conversation."""
+    """Read O(1) lightweight index & parsed messages for one live conversation without full scans."""
     cid = (conversation_id or "").strip()
     if not cid:
         return None, None
-    for item in scan_local_antigravity_index(roots=roots):
-        if item.conversation_id == cid:
-            msgs = parse_transcript_messages(item.transcript_path, item.full_path)
-            return item, msgs
-    return None, None
+
+    target_roots = roots if roots is not None else get_default_antigravity_roots()
+    best: LocalConversationIndex | None = None
+
+    for root in target_roots:
+        if not root.is_dir():
+            continue
+        is_app_root = root.name == "antigravity"
+        conv_db_dir = root / "conversations"
+        db_path = root / "conversation_summaries.db"
+        logs_dir = root / "brain" / cid / ".system_generated" / "logs"
+        t_path = logs_dir / "transcript.jsonl"
+        f_path = logs_dir / "transcript_full.jsonl"
+        has_t = t_path.is_file()
+        has_f = f_path.is_file()
+        t_size = 0
+        t_mtime = 0
+        if has_t:
+            st = t_path.stat()
+            t_size = st.st_size
+            t_mtime = int(st.st_mtime)
+
+        row: dict[str, Any] | None = None
+        if db_path.is_file():
+            rows, _ = _query_summaries_safe(db_path, conversation_id=cid)
+            if rows:
+                row = rows[0]
+
+        if row is not None:
+            sc = int(row.get("step_count") or 0)
+            last_mod = row.get("last_modified_time")
+            app_status = _normalize_app_status(
+                str(row.get("status") or ""),
+                row.get("not_fully_idle", 0),
+            )
+            project_id = _normalize_project_id(row.get("project_id"))
+            fp = (
+                f"{SYNC_SCHEMA_VERSION}:{t_size}:{t_mtime}:{sc}:{project_id}"
+                if has_t
+                else f"{SYNC_SCHEMA_VERSION}:db:{last_mod}:{sc}:{project_id}"
+            )
+            updated_ts = max(_parse_iso_ts(last_mod), float(t_mtime))
+            active_model = _read_cached_model_name(cid, conv_db_dir) if (is_app_root and conv_db_dir.is_dir()) else ""
+            entry = LocalConversationIndex(
+                conversation_id=cid,
+                title=(str(row.get("title") or "").strip() or f"会话 {cid[:8]}"),
+                step_count=sc,
+                updated_at=updated_ts,
+                workspace_dir=_parse_workspace_uris(str(row.get("workspace_uris") or "")),
+                transcript_path=t_path if has_t else None,
+                full_path=f_path if has_f else None,
+                fingerprint=fp,
+                transcript_size=t_size,
+                project_id=project_id,
+                app_status=app_status,
+                active_model=active_model,
+                root_name=root.name,
+            )
+        elif has_t:
+            fp = f"{SYNC_SCHEMA_VERSION}:{t_size}:{t_mtime}:0"
+            active_model = _read_cached_model_name(cid, conv_db_dir) if (is_app_root and conv_db_dir.is_dir()) else ""
+            entry = LocalConversationIndex(
+                conversation_id=cid,
+                title=f"反重力会话 {cid[:8]}",
+                step_count=0,
+                updated_at=float(t_mtime),
+                workspace_dir="",
+                transcript_path=t_path,
+                full_path=f_path if has_f else None,
+                fingerprint=fp,
+                transcript_size=t_size,
+                active_model=active_model,
+                root_name=root.name,
+            )
+        else:
+            continue
+
+        if best is None:
+            best = entry
+        else:
+            best_is_app = best.root_name == "antigravity"
+            if (is_app_root and not best_is_app) or (
+                is_app_root == best_is_app
+                and (entry.transcript_size > best.transcript_size or entry.updated_at > best.updated_at)
+            ):
+                best = entry
+
+    if best is None:
+        return None, None
+    msgs = parse_transcript_messages(best.transcript_path, best.full_path)
+    return best, msgs

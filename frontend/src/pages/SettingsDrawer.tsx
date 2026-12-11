@@ -297,6 +297,18 @@ export function SettingsDrawer({
                   {bridgeStatus?.sidecar_running ? '已在线联动' : '等待桌面版重启'}
                 </span>
               </div>
+              <div className="flex items-center justify-between">
+                <span className="opacity-75">原生 --as-user / 原地切模型</span>
+                <span
+                  className={
+                    bridgeStatus?.supports_as_user
+                      ? 'text-emerald-400 font-medium'
+                      : 'text-amber-300'
+                  }
+                >
+                  {bridgeStatus?.supports_as_user ? '已启用 (v2.39+)' : '未启用（需更新插件并重启）'}
+                </span>
+              </div>
               {bridgeStatus?.detail && (
                 <div className="rounded-xl bg-black/25 border border-white/10 p-2 text-[11px] opacity-85 leading-relaxed">
                   {bridgeStatus.detail}
@@ -347,13 +359,13 @@ export function SettingsDrawer({
                 [
                   [
                     'native_first',
-                    '原生输入框同步优先（推荐）',
-                    '续聊时优先同步写入桌面版 Antigravity 对话输入框，电脑界面实时显示用户气泡；锁屏或窗口不匹配时自动回退 Sidecar。',
+                    '原生用户气泡优先（推荐）',
+                    'Antigravity v2.39+ 优先走官方 Sidecar --as-user 原生续聊与原地切模型（锁屏/后台可用、不抢焦点）；旧版桌面自动回退 UIA 输入框同步。',
                   ],
                   [
                     'bridge_only',
                     '仅 Sidecar 静默通道',
-                    '全程通过官方 Sidecar 通道发送指令，不触发电脑桌面输入框与剪贴板。',
+                    '全程仅通过官方 Sidecar 通道发送指令（支持 v2.39+ --as-user），绝不触碰电脑桌面 UIA 与剪贴板。',
                   ],
                 ] as const
               ).map(([modeId, label, desc]) => {

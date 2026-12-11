@@ -15,6 +15,7 @@ from app.agy.local_sync import (
     parse_transcript_messages,
     scan_local_antigravity_index,
 )
+from app.agy.models_catalog import model_catalog_service
 from app.agy.sessions import ChatMessage, ChatSession, session_store
 from app.agy.telemetry import read_conversation_telemetry
 from app.config import PROJECT_ROOT, load_settings
@@ -214,13 +215,15 @@ class DesktopLiveCoordinator:
 
         try:
             conv_id = (sess.agy_conversation_id or "").strip()
-            target_project_id = (project_id or sess.project_id or str(status.get("bound_project_id") or "")).strip()
+            raw_pid = (project_id or sess.project_id or str(status.get("bound_project_id") or "")).strip()
+            target_project_id = "" if raw_pid.lower() == "outside-of-project" else raw_pid
             if not conv_id:
                 before_ids = {item.conversation_id for item in scan_local_antigravity_index()}
                 title_hint = sess.title if sess.title not in {"新对话", "主工作台"} else ""
+                new_model_slug = model_catalog_service.resolve_model_slug(chosen_model)
                 resp = await bridge_client.new_conversation(
                     prompt=effective_prompt,
-                    model=chosen_model,
+                    model=new_model_slug,
                     title=title_hint,
                     project_id=target_project_id,
                 )
@@ -237,15 +240,41 @@ class DesktopLiveCoordinator:
                 session_store.update_session(
                     session_id,
                     agy_conversation_id=conv_id,
-                    model=chosen_model or sess.model,
-                    active_model=chosen_model or sess.active_model,
+                    model="",
+                    active_model=new_model_slug or chosen_model or sess.active_model,
                     project_id=target_project_id,
                     source="antigravity_local",
                     app_status="running",
                 )
             else:
-                dispatched_native = False
-                if settings.message_dispatch_mode == "native_first":
+                supports_as_user = bool(status.get("supports_as_user", False))
+                supports_send_model = bool(status.get("supports_send_model", False))
+                requested_slug = model_catalog_service.resolve_model_slug(model_id or sess.model)
+                current_slug = model_catalog_service.resolve_model_slug(sess.active_model)
+                switch_model_slug = (
+                    requested_slug
+                    if (supports_send_model and requested_slug and (requested_slug != current_slug or bool(sess.model)))
+                    else ""
+                )
+
+                dispatched = False
+                dispatched_as_user = False
+
+                # Preferred in Antigravity v2.39+: native Sidecar `--as-user [--model=...]`
+                # Zero UIA/clipboard interference, works when locked/minimized, native user bubble & in-place model switch!
+                if supports_as_user:
+                    send_resp = await bridge_client.send_message(
+                        conversation_id=conv_id,
+                        prompt=effective_prompt,
+                        project_id=target_project_id,
+                        model=switch_model_slug,
+                        as_user=True,
+                    )
+                    dispatched = True
+                    dispatched_as_user = bool(send_resp.get("dispatched_as_user", False))
+
+                # Legacy fallback when Sidecar does not support `--as-user` yet
+                if not dispatched and settings.message_dispatch_mode == "native_first":
                     base_idx, base_msgs = await asyncio.to_thread(get_single_conversation_snapshot, conv_id)
                     before_size = base_idx.transcript_size if base_idx else 0
                     before_steps = base_idx.step_count if base_idx else 0
@@ -265,19 +294,26 @@ class DesktopLiveCoordinator:
                                 or cur_idx.step_count > before_steps
                                 or cur_idx.app_status == "running"
                             ):
-                                dispatched_native = True
+                                dispatched = True
                                 break
                             if cur_msgs is not None and len(cur_msgs) > before_count:
-                                dispatched_native = True
+                                dispatched = True
                                 break
 
-                if not dispatched_native:
+                if not dispatched:
                     await bridge_client.send_message(
                         conversation_id=conv_id,
                         prompt=effective_prompt,
                         project_id=target_project_id,
+                        as_user=False,
                     )
-                session_store.update_session(session_id, app_status="running")
+
+                upd_kwargs: dict[str, Any] = {"app_status": "running"}
+                if dispatched_as_user and switch_model_slug:
+                    upd_kwargs["active_model"] = switch_model_slug
+                    upd_kwargs["model"] = ""
+                    self._live_models[conv_id] = switch_model_slug
+                session_store.update_session(session_id, **upd_kwargs)
 
             self.ensure_watching(session_id, conv_id)
             await self._sync_once(session_id, conv_id)

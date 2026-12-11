@@ -20,8 +20,10 @@ interface ModelEffortPickerProps {
   error?: string;
   currentModelId: string;
   isExistingConversation: boolean;
+  supportsInPlaceModelSwitch?: boolean;
   onRefresh: () => void;
   onConfirmNewModel: (modelId: string) => void;
+  onSwitchModelInPlace?: (modelId: string) => void;
   onForkWithModel: (modelId: string) => void;
   onSwitchToDesktop: () => void;
 }
@@ -31,18 +33,26 @@ function findFamilyAndIndex(
   modelId: string
 ): { family: ModelFamily | null; effortIdx: number; plannerId: string } {
   const target = (modelId || '').trim();
+  const targetLow = target.toLowerCase();
   for (const fam of families) {
     if (fam.family_id === 'orchestrator') {
-      const p = fam.planners.find((item) => item.model_id === target);
+      const p = fam.planners.find(
+        (item) => item.model_id.toLowerCase() === targetLow || item.display_name.toLowerCase() === targetLow
+      );
       if (p) {
         return { family: fam, effortIdx: 0, plannerId: p.id };
       }
     }
-    const eIdx = fam.efforts.findIndex((e) => e.model_id === target);
+    const eIdx = fam.efforts.findIndex(
+      (e) => e.model_id.toLowerCase() === targetLow || e.display_name.toLowerCase() === targetLow
+    );
     if (eIdx >= 0) {
       return { family: fam, effortIdx: eIdx, plannerId: '' };
     }
-    if (fam.default_model_id === target) {
+    if (
+      fam.default_model_id.toLowerCase() === targetLow ||
+      (fam.efforts.length === 0 && fam.planners.length === 0 && fam.display_name.toLowerCase() === targetLow)
+    ) {
       const defIdx = Math.max(
         0,
         fam.efforts.findIndex((e) => e.model_id === fam.default_model_id)
@@ -67,8 +77,10 @@ export function ModelEffortPicker({
   error,
   currentModelId,
   isExistingConversation,
+  supportsInPlaceModelSwitch = false,
   onRefresh,
   onConfirmNewModel,
+  onSwitchModelInPlace,
   onForkWithModel,
   onSwitchToDesktop,
 }: ModelEffortPickerProps) {
@@ -124,11 +136,24 @@ export function ModelEffortPicker({
     return activeFamily.display_name;
   }, [activeFamily, effortIndex, plannerId]);
 
+  const currentNormalizedId = useMemo(() => {
+    const matched = findFamilyAndIndex(families, currentModelId);
+    if (!matched.family) return (currentModelId || '').trim().toLowerCase();
+    if (matched.family.family_id === 'orchestrator') {
+      const p = matched.family.planners.find((item) => item.id === matched.plannerId);
+      if (p) return p.model_id.toLowerCase();
+    }
+    if (matched.family.efforts[matched.effortIdx]) {
+      return matched.family.efforts[matched.effortIdx].model_id.toLowerCase();
+    }
+    return matched.family.default_model_id.toLowerCase();
+  }, [families, currentModelId]);
+
   const changedExisting =
     isExistingConversation &&
     Boolean(selectedModelId) &&
     Boolean(currentModelId) &&
-    selectedModelId !== currentModelId;
+    selectedModelId.toLowerCase() !== currentNormalizedId;
 
   const activeTheme = useMemo(
     () =>
@@ -430,43 +455,81 @@ export function ModelEffortPicker({
                 </div>
               )}
 
-              {/* Existing Conversation Soft-Guard Dual Action */}
+              {/* Existing Conversation Action Panel */}
               {changedExisting && (
-                <div className="rounded-2xl bg-amber-500/12 border border-amber-400/35 p-3.5 space-y-2.5">
-                  <div className="flex items-start gap-2">
-                    <ArrowRightLeft className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-                    <div className="space-y-0.5">
-                      <div className="font-semibold text-amber-200">当前对话已绑定模型</div>
-                      <div className="text-[11px] opacity-85 leading-relaxed">
-                        官方桌面联动仅支持在新建对话时指定模型（`agentapi` 限制）。你可以直接按新模型新开续聊，或切去电脑遥控点击桌面模型栏。
+                supportsInPlaceModelSwitch && onSwitchModelInPlace ? (
+                  <div className="rounded-2xl bg-sky-500/12 border border-sky-400/35 p-3.5 space-y-2.5">
+                    <div className="flex items-start gap-2">
+                      <ArrowRightLeft className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-sky-200">支持当前对话原地切换模型</div>
+                        <div className="text-[11px] opacity-85 leading-relaxed">
+                          已检测到 Antigravity 原生 <code className="font-mono">--as-user --model</code> 通道。下一条消息可直接按所选模型原地续聊，也可选择新开续聊。
+                        </div>
                       </div>
                     </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSwitchModelInPlace(selectedModelId);
+                          onClose();
+                        }}
+                        className="min-h-[42px] rounded-xl bg-sky-500/30 border border-sky-400/55 text-sky-100 font-semibold flex items-center justify-center gap-1.5 px-3"
+                      >
+                        <ArrowRightLeft className="w-4 h-4 shrink-0" />
+                        <span>原地切换（下条生效）</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onForkWithModel(selectedModelId);
+                          onClose();
+                        }}
+                        className="min-h-[42px] rounded-xl bg-violet-500/20 border border-violet-400/45 text-violet-100 font-medium flex items-center justify-center gap-1.5 px-3"
+                      >
+                        <GitBranchPlus className="w-4 h-4 shrink-0" />
+                        <span>同项目新开续聊</span>
+                      </button>
+                    </div>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onForkWithModel(selectedModelId);
-                        onClose();
-                      }}
-                      className="min-h-[42px] rounded-xl bg-sky-500/25 border border-sky-400/50 text-sky-100 font-semibold flex items-center justify-center gap-1.5 px-3"
-                    >
-                      <GitBranchPlus className="w-4 h-4 shrink-0" />
-                      <span>同项目新开续聊</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onSwitchToDesktop();
-                      }}
-                      className="min-h-[42px] rounded-xl bg-violet-500/20 border border-violet-400/45 text-violet-100 font-medium flex items-center justify-center gap-1.5 px-3"
-                    >
-                      <MonitorSmartphone className="w-4 h-4 shrink-0" />
-                      <span>去 Tab 2 点桌面模型栏</span>
-                    </button>
+                ) : (
+                  <div className="rounded-2xl bg-amber-500/12 border border-amber-400/35 p-3.5 space-y-2.5">
+                    <div className="flex items-start gap-2">
+                      <ArrowRightLeft className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-amber-200">当前对话已绑定模型</div>
+                        <div className="text-[11px] opacity-85 leading-relaxed">
+                          当前 Sidecar 尚未启用原生 <code className="font-mono">--as-user</code>（更新插件并重启桌面版后可支持原地切模型）。你可以先新开续聊，或去电脑遥控点桌面模型栏。
+                        </div>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onForkWithModel(selectedModelId);
+                          onClose();
+                        }}
+                        className="min-h-[42px] rounded-xl bg-sky-500/25 border border-sky-400/50 text-sky-100 font-semibold flex items-center justify-center gap-1.5 px-3"
+                      >
+                        <GitBranchPlus className="w-4 h-4 shrink-0" />
+                        <span>同项目新开续聊</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onSwitchToDesktop();
+                        }}
+                        className="min-h-[42px] rounded-xl bg-violet-500/20 border border-violet-400/45 text-violet-100 font-medium flex items-center justify-center gap-1.5 px-3"
+                      >
+                        <MonitorSmartphone className="w-4 h-4 shrink-0" />
+                        <span>去 Tab 2 点桌面模型栏</span>
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )
               )}
             </>
           )}
@@ -475,17 +538,46 @@ export function ModelEffortPicker({
         {/* Footer */}
         <div className="px-4 py-3 border-t border-white/10 flex items-center justify-between gap-2 shrink-0">
           <div className="text-[11px] opacity-65 truncate font-mono">{selectedModelId || '未选择'}</div>
-          <button
-            type="button"
-            disabled={!selectedModelId}
-            onClick={() => {
-              onConfirmNewModel(selectedModelId);
-              onClose();
-            }}
-            className="min-h-[40px] px-5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 text-white font-semibold text-xs disabled:opacity-40"
-          >
-            {isExistingConversation ? '设为新建默认' : '确认使用此模型'}
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isExistingConversation && supportsInPlaceModelSwitch && onSwitchModelInPlace && changedExisting ? (
+              <>
+                <button
+                  type="button"
+                  disabled={!selectedModelId}
+                  onClick={() => {
+                    onConfirmNewModel(selectedModelId);
+                    onClose();
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium disabled:opacity-40"
+                >
+                  设为默认
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedModelId}
+                  onClick={() => {
+                    onSwitchModelInPlace(selectedModelId);
+                    onClose();
+                  }}
+                  className="min-h-[40px] px-4 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 text-white font-semibold text-xs disabled:opacity-40"
+                >
+                  原地切换此模型
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={!selectedModelId}
+                onClick={() => {
+                  onConfirmNewModel(selectedModelId);
+                  onClose();
+                }}
+                className="min-h-[40px] px-5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 text-white font-semibold text-xs disabled:opacity-40"
+              >
+                {isExistingConversation ? '设为新建默认' : '确认使用此模型'}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </dialog>

@@ -91,6 +91,9 @@ export interface BridgeStatus {
   plugin_enabled: boolean;
   sidecar_running: boolean;
   agentapi_available: boolean;
+  supports_as_user?: boolean;
+  supports_send_model?: boolean;
+  bridge_version?: string;
   bound_project_id: string;
   needs_app_restart: boolean;
   detail: string;
@@ -186,6 +189,7 @@ export interface AlignLocalResponse {
     needs_update: number;
     up_to_date: number;
   };
+  pruned_session_ids?: string[];
 }
 
 export interface PullLocalResponse {

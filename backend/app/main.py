@@ -92,7 +92,7 @@ async def lifespan(_app: FastAPI):
     await tunnel_manager.stop()
 
 
-app = FastAPI(title="AgyPocket", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="AgyPocket", version="2.2.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -156,6 +156,7 @@ class UpdateSessionReq(BaseModel):
     workspace_dir: str | None = None
     permission_mode: PermissionTier | None = None
     model: str | None = None
+    active_model: str | None = None
     project_id: str | None = None
 
 

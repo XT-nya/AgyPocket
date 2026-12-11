@@ -38,6 +38,8 @@ const RUNTIME_FILE = path.join(DATA_DIR, 'bridge_runtime.json');
 const CONFIG_FILE = path.join(os.homedir(), '.gemini', 'config', 'config.json');
 const AUTH_TOKEN = crypto.randomBytes(32).toString('hex');
 const STARTED_AT = Date.now() / 1000;
+const BRIDGE_VERSION = '1.1.0';
+let cachedCapabilities = null;
 
 function atomicWriteJson(filePath, payload) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -98,6 +100,36 @@ function resolveAgentApiRunner() {
   }
 
   return { exe: 'agentapi', prefixArgs: [], source: 'PATH' };
+}
+
+function probeAgentApiCapabilities() {
+  const runner = resolveAgentApiRunner();
+  if (cachedCapabilities && cachedCapabilities.source === runner.source) {
+    return Promise.resolve(cachedCapabilities);
+  }
+  return new Promise((resolve) => {
+    execFile(
+      runner.exe,
+      [...runner.prefixArgs, 'send-message', '--help'],
+      {
+        env: { ...process.env },
+        windowsHide: true,
+        timeout: 8000,
+        maxBuffer: 1024 * 1024,
+      },
+      (_err, stdout, stderr) => {
+        const combined = `${stdout || ''}\n${stderr || ''}`;
+        const supportsAsUser = combined.includes('--as-user');
+        const supportsSendModel = supportsAsUser && combined.includes('--model');
+        cachedCapabilities = {
+          source: runner.source,
+          supports_as_user: supportsAsUser,
+          supports_send_model: supportsSendModel,
+        };
+        resolve(cachedCapabilities);
+      },
+    );
+  });
 }
 
 function runAgentApi(args, { projectId = '', timeoutMs = 45000 } = {}) {
@@ -252,12 +284,16 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && reqUrl.pathname === '/health') {
       const runner = resolveAgentApiRunner();
+      const caps = await probeAgentApiCapabilities();
       sendJson(res, 200, {
         ok: true,
+        bridge_version: BRIDGE_VERSION,
         pid: process.pid,
         started_at: STARTED_AT,
         agentapi_available: runner.exe === 'agentapi' || fs.existsSync(runner.exe),
         agentapi_source: runner.source,
+        supports_as_user: caps.supports_as_user,
+        supports_send_model: caps.supports_send_model,
         sidecar_project_id: readSidecarProjectId(),
         events_dir: EVENTS_DIR,
       });
@@ -279,8 +315,8 @@ const server = http.createServer(async (req, res) => {
       }
 
       const args = ['new-conversation'];
-      if (model) args.push('--model', model);
-      if (title) args.push('--title', title);
+      if (model) args.push(`--model=${model}`);
+      if (title) args.push(`--title=${title}`);
       args.push(prompt);
 
       const beforeFiles = listEventFiles();
@@ -302,6 +338,8 @@ const server = http.createServer(async (req, res) => {
       let prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
       const title = typeof body.title === 'string' ? body.title.trim() : '';
       const projectId = typeof body.project_id === 'string' ? body.project_id.trim() : '';
+      const model = typeof body.model === 'string' ? body.model.trim() : '';
+      const wantsAsUser = body.as_user !== false;
       if (!conversationId || !prompt) {
         sendJson(res, 400, { ok: false, error: 'conversation_id and prompt are required' });
         return;
@@ -310,14 +348,47 @@ const server = http.createServer(async (req, res) => {
         prompt = ` ${prompt}`;
       }
 
-      const args = ['send-message'];
-      if (title) args.push('--title', title);
-      args.push(conversationId, prompt);
+      const caps = await probeAgentApiCapabilities();
+      let dispatchedAsUser = false;
+      let usedModel = '';
+      let result;
 
-      const result = await runAgentApi(args, { projectId });
+      if (wantsAsUser && caps.supports_as_user) {
+        const asUserArgs = ['send-message', '--as-user'];
+        if (model && caps.supports_send_model) {
+          asUserArgs.push(`--model=${model}`);
+          usedModel = model;
+        }
+        if (title) asUserArgs.push(`--title=${title}`);
+        asUserArgs.push(conversationId, prompt);
+
+        try {
+          result = await runAgentApi(asUserArgs, { projectId });
+          dispatchedAsUser = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/unknown flag|flag provided but not defined|unknown option/i.test(msg)) {
+            usedModel = '';
+            const legacyArgs = ['send-message'];
+            if (title) legacyArgs.push(`--title=${title}`);
+            legacyArgs.push(conversationId, prompt);
+            result = await runAgentApi(legacyArgs, { projectId });
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        const legacyArgs = ['send-message'];
+        if (title) legacyArgs.push(`--title=${title}`);
+        legacyArgs.push(conversationId, prompt);
+        result = await runAgentApi(legacyArgs, { projectId });
+      }
+
       sendJson(res, 200, {
         ok: true,
         conversation_id: conversationId,
+        dispatched_as_user: dispatchedAsUser,
+        model: usedModel,
         stdout: result.stdout.trim(),
         stderr: result.stderr.trim(),
       });
@@ -350,14 +421,18 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(0, '127.0.0.1', () => {
+server.listen(0, '127.0.0.1', async () => {
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const caps = await probeAgentApiCapabilities();
   atomicWriteJson(RUNTIME_FILE, {
+    bridge_version: BRIDGE_VERSION,
     port,
     token: AUTH_TOKEN,
     pid: process.pid,
     started_at: STARTED_AT,
+    supports_as_user: caps.supports_as_user,
+    supports_send_model: caps.supports_send_model,
     events_dir: EVENTS_DIR,
     sidecar_project_id: readSidecarProjectId(),
   });

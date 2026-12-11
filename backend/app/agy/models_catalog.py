@@ -277,5 +277,33 @@ class ModelCatalogService:
                     return str(pl.get("display_name") or target)
         return target
 
+    def resolve_model_slug(self, model_id_or_label: str) -> str:
+        """Convert a model display label or slug into a valid CLI/agentapi model slug."""
+        raw = (model_id_or_label or "").strip()
+        if not raw:
+            return ""
+        if not self._families:
+            self._load_disk_cache()
+        low = raw.lower()
+        for fam in self._families:
+            def_id = str(fam.get("default_model_id") or "").strip()
+            disp = str(fam.get("display_name") or "").strip()
+            if def_id and (def_id.lower() == low or (disp and disp.lower() == low and not fam.get("efforts") and not fam.get("planners"))):
+                return def_id
+            for eff in fam.get("efforts") or []:
+                mid = str(eff.get("model_id") or "").strip()
+                edisp = str(eff.get("display_name") or "").strip()
+                if mid and (mid.lower() == low or (edisp and edisp.lower() == low)):
+                    return mid
+            for pl in fam.get("planners") or []:
+                mid = str(pl.get("model_id") or "").strip()
+                pdisp = str(pl.get("display_name") or "").strip()
+                if mid and (mid.lower() == low or (pdisp and pdisp.lower() == low)):
+                    return mid
+        # Accept valid slug / tier aliases directly, reject unmapped display names containing whitespace
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,80}", raw):
+            return raw
+        return ""
+
 
 model_catalog_service = ModelCatalogService()

@@ -193,6 +193,28 @@ class SessionStore:
             self._write_all_unlocked(remaining)
             return True
 
+    def prune_local_sessions(
+        self,
+        valid_agy_ids: set[str],
+        excluded_agy_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Remove cached antigravity_local sessions that are excluded (subagents/killed) or deleted."""
+        excluded = excluded_agy_ids or set()
+        with self._lock:
+            sessions = self._read_all_unlocked()
+            kept: list[ChatSession] = []
+            removed_ids: list[str] = []
+            for s in sessions:
+                cid = (s.agy_conversation_id or "").strip()
+                if s.source == "antigravity_local" and cid:
+                    if cid in excluded or (valid_agy_ids and cid not in valid_agy_ids):
+                        removed_ids.append(s.id)
+                        continue
+                kept.append(s)
+            if removed_ids:
+                self._write_all_unlocked(kept)
+            return removed_ids
+
     def find_by_agy_conversation_id(self, agy_conv_id: str) -> ChatSession | None:
         if not agy_conv_id:
             return None
@@ -247,8 +269,8 @@ class SessionStore:
                 project_id=project_id,
                 workspace_dir=workspace_dir or settings.workspace_dir,
                 permission_mode=settings.default_permission_mode,
-                model=active_model or settings.model,
-                active_model=active_model or settings.model,
+                model="",
+                active_model=active_model,
                 app_status=app_status or "idle",
                 source="antigravity_local",
                 sync_fingerprint=sync_fingerprint,

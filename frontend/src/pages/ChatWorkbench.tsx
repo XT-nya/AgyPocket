@@ -8,9 +8,12 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   Download,
   FileText,
+  FolderClosed,
   FolderGit2,
   FolderOpen,
   HardDriveDownload,
@@ -18,6 +21,7 @@ import {
   PanelLeft,
   Pin,
   RefreshCw,
+  Search,
   Send,
   Square,
   Trash2,
@@ -109,16 +113,54 @@ function CodeBlockPre(props: React.HTMLAttributes<HTMLPreElement>) {
   );
 }
 
+const COLLAPSED_PROJECTS_KEY = 'agypocket-collapsed-projects';
+const OUTSIDE_GROUP_KEY = '__outside__';
+
+function loadCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_PROJECTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const out: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        out[k] = Boolean(v);
+      }
+      return out;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
+function saveCollapsedGroups(next: Record<string, boolean>): void {
+  try {
+    localStorage.setItem(COLLAPSED_PROJECTS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function resolveDisplayLabel(families: ModelFamily[], modelId: string): string {
   const target = (modelId || '').trim();
   if (!target) return '';
+  const targetLow = target.toLowerCase();
   for (const fam of families) {
-    if (fam.default_model_id === target && fam.efforts.length === 0 && fam.planners.length === 0) {
+    if (
+      (fam.default_model_id.toLowerCase() === targetLow || fam.display_name.toLowerCase() === targetLow) &&
+      fam.efforts.length === 0 &&
+      fam.planners.length === 0
+    ) {
       return fam.display_name;
     }
-    const eff = fam.efforts.find((e) => e.model_id === target);
+    const eff = fam.efforts.find(
+      (e) => e.model_id.toLowerCase() === targetLow || e.display_name.toLowerCase() === targetLow
+    );
     if (eff) return eff.display_name;
-    const pl = fam.planners.find((p) => p.model_id === target);
+    const pl = fam.planners.find(
+      (p) => p.model_id.toLowerCase() === targetLow || p.display_name.toLowerCase() === targetLow
+    );
     if (pl) return pl.display_name;
   }
   return target;
@@ -162,6 +204,8 @@ export function ChatWorkbench({
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [dismissedBridgeBanner, setDismissedBridgeBanner] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(loadCollapsedGroups);
+  const [drawerSearch, setDrawerSearch] = useState('');
 
   const wsRef = useRef<ManagedWebSocket | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -330,6 +374,15 @@ export function ChatWorkbench({
     try {
       const fpMap = await getCachedFingerprintMap();
       const alignRes = await api.alignLocalSessions(fpMap);
+      const prunedIds = alignRes.pruned_session_ids || [];
+      if (prunedIds.length > 0) {
+        await Promise.all(prunedIds.map((id) => removeCachedSession(id).catch(() => {})));
+        setCachedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of prunedIds) next.delete(id);
+          return next;
+        });
+      }
       const changed = alignRes.items.filter((x) => x.status !== 'up_to_date');
 
       if (changed.length > 0) {
@@ -338,9 +391,11 @@ export function ChatWorkbench({
           fpMap
         );
         await putCachedSessions(pullRes.synced_sessions);
-        const updatedCacheSet = new Set(cachedIds);
-        for (const s of pullRes.synced_sessions) updatedCacheSet.add(s.id);
-        setCachedIds(updatedCacheSet);
+        setCachedIds((prev) => {
+          const next = new Set(prev);
+          for (const s of pullRes.synced_sessions) next.add(s.id);
+          return next;
+        });
         setSyncSummary(`已增量更新 ${pullRes.synced_sessions.length} 个桌面版会话并缓存`);
         if (manual) onToast(`已对齐并更新 ${pullRes.synced_sessions.length} 个本地反重力会话`);
       } else {
@@ -540,7 +595,7 @@ export function ChatWorkbench({
 
   const effectiveModelId = useMemo(() => {
     if (activeSession?.agy_conversation_id) {
-      return activeSession.active_model || activeSession.model || model;
+      return activeSession.model || activeSession.active_model || model;
     }
     return activeSession?.model || model;
   }, [activeSession, model]);
@@ -559,11 +614,14 @@ export function ChatWorkbench({
   const handleSend = () => {
     const trimmed = prompt.trim();
     if (!trimmed || !activeSession || agentStatus === 'running' || agentStatus === 'thinking') return;
+    const modelForDispatch = activeSession.agy_conversation_id
+      ? activeSession.model || ''
+      : activeSession.model || model;
     const sent = wsRef.current?.sendJson({
       type: 'send_prompt',
       session_id: activeSession.id,
       prompt: trimmed,
-      model: effectiveModelId,
+      model: modelForDispatch,
       project_id: activeSession.project_id || boundProjectId,
       attach_screenshot: attachScreenshot,
     });
@@ -625,6 +683,19 @@ export function ChatWorkbench({
       onToast(`已使用 ${resolveDisplayLabel(modelFamilies, newModelId)} 在同项目新开续聊`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '新开续聊失败');
+    }
+  };
+
+  const handleSwitchModelInPlace = async (newModelId: string) => {
+    if (!activeSession) return;
+    try {
+      const res = await api.patchSession(activeSession.id, { model: newModelId });
+      setActiveSession(res.session);
+      await putCachedSession(res.session);
+      setSessions((prev) => prev.map((item) => (item.id === res.session.id ? toSummary(res.session) : item)));
+      onToast(`已原地切为 ${resolveDisplayLabel(modelFamilies, newModelId)}（下条消息生效）`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '原地切换模型失败');
     }
   };
 
@@ -708,20 +779,58 @@ export function ChatWorkbench({
 
   const groupedSessions = useMemo(() => {
     const knownProjectIds = new Set(projects.map((p) => p.id));
+    const projectNameById = new Map(projects.map((p) => [p.id, p.name.toLowerCase()]));
     const byProject = new Map<string, SessionSummary[]>();
     for (const p of projects) byProject.set(p.id, []);
     const outside: SessionSummary[] = [];
+    const q = drawerSearch.trim().toLowerCase();
 
     for (const s of sessions) {
       const pid = (s.project_id || '').trim();
-      if (pid && knownProjectIds.has(pid)) {
+      const inKnown = Boolean(pid && knownProjectIds.has(pid));
+      if (q) {
+        const projName = inKnown ? projectNameById.get(pid) || '' : '项目外对话';
+        const mLabel = resolveDisplayLabel(modelFamilies, s.model || s.active_model || '').toLowerCase();
+        const haystack = `${s.title} ${s.workspace_dir} ${s.active_model || ''} ${s.model || ''} ${mLabel} ${projName}`.toLowerCase();
+        if (!haystack.includes(q)) continue;
+      }
+      if (inKnown) {
         byProject.get(pid)!.push(s);
       } else {
         outside.push(s);
       }
     }
     return { byProject, outside };
-  }, [projects, sessions]);
+  }, [projects, sessions, drawerSearch, modelFamilies]);
+
+  const toggleGroupCollapsed = (groupKey: string) => {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [groupKey]: !prev[groupKey] };
+      saveCollapsedGroups(next);
+      return next;
+    });
+  };
+
+  const allDrawerGroupKeys = useMemo(() => {
+    const keys = projects.map((p) => p.id);
+    if (groupedSessions.outside.length > 0) keys.push(OUTSIDE_GROUP_KEY);
+    return keys;
+  }, [projects, groupedSessions.outside.length]);
+
+  const allGroupsCollapsed = useMemo(
+    () => allDrawerGroupKeys.length > 0 && allDrawerGroupKeys.every((k) => Boolean(collapsedGroups[k])),
+    [allDrawerGroupKeys, collapsedGroups]
+  );
+
+  const handleToggleAllGroups = () => {
+    const targetCollapsed = !allGroupsCollapsed;
+    const next: Record<string, boolean> = { ...collapsedGroups };
+    for (const key of allDrawerGroupKeys) {
+      next[key] = targetCollapsed;
+    }
+    setCollapsedGroups(next);
+    saveCollapsedGroups(next);
+  };
 
   const CapsuleSlot = useMemo(() => frontendPluginRegistry.getCapsuleComponent(), []);
   const isBusy = agentStatus === 'thinking' || agentStatus === 'running';
@@ -995,8 +1104,10 @@ export function ChatWorkbench({
         error={modelsError}
         currentModelId={effectiveModelId}
         isExistingConversation={isExistingConv}
+        supportsInPlaceModelSwitch={Boolean(bridgeStatus?.supports_as_user && bridgeStatus?.supports_send_model)}
         onRefresh={onRefreshModels}
         onConfirmNewModel={handleConfirmModelForNew}
+        onSwitchModelInPlace={handleSwitchModelInPlace}
         onForkWithModel={handleForkWithModel}
         onSwitchToDesktop={onSwitchToDesktop}
       />
@@ -1011,26 +1122,51 @@ export function ChatWorkbench({
         className="w-[min(23rem,90dvw)] h-[100dvh] rounded-r-3xl"
       >
         <div className="h-full glass-elevated border-r border-white/15 flex flex-col p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 id="session-drawer-title" className="text-base font-bold">
-              共享项目与会话
-            </h2>
-            <button
-              type="button"
-              onClick={() => drawerRef.current?.close()}
-              className="w-10 h-10 rounded-xl hover:bg-white/10 flex items-center justify-center"
-              aria-label="关闭会话列表"
-              autoFocus
-            >
-              <X className="w-5 h-5" />
-            </button>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <h2 id="session-drawer-title" className="text-base font-bold truncate">
+                共享项目与会话
+              </h2>
+              <span className="px-1.5 py-0.5 rounded-md bg-white/10 text-[10px] font-mono opacity-75 shrink-0">
+                {sessions.length}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleToggleAllGroups}
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-[11px] opacity-85 hover:opacity-100"
+                title={allGroupsCollapsed ? '展开全部项目会话' : '折叠全部项目会话'}
+              >
+                {allGroupsCollapsed ? (
+                  <>
+                    <ChevronsUpDown className="w-3.5 h-3.5 text-sky-300" />
+                    <span>全展</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronsDownUp className="w-3.5 h-3.5 text-sky-300" />
+                    <span>全折</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => drawerRef.current?.close()}
+                className="w-9 h-9 rounded-xl hover:bg-white/10 flex items-center justify-center"
+                aria-label="关闭会话列表"
+                autoFocus
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => handleCreateSession()}
-              className="min-h-[42px] rounded-xl bg-sky-500/20 border border-sky-400/40 text-sky-200 font-medium text-xs flex items-center justify-center gap-1.5"
+              className="min-h-[40px] rounded-xl bg-sky-500/20 border border-sky-400/40 text-sky-200 font-medium text-xs flex items-center justify-center gap-1.5"
             >
               <MessageSquarePlus className="w-4 h-4" />
               <span>新建对话</span>
@@ -1039,11 +1175,33 @@ export function ChatWorkbench({
               type="button"
               onClick={() => syncLocalAntigravity(true)}
               disabled={syncingLocal}
-              className="min-h-[42px] rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-medium text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+              className="min-h-[40px] rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-medium text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncingLocal ? 'animate-spin' : ''}`} />
               <span>{syncingLocal ? '对齐中...' : '对齐桌面会话'}</span>
             </button>
+          </div>
+
+          {/* Search box */}
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 opacity-55 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={drawerSearch}
+              onChange={(e) => setDrawerSearch(e.target.value)}
+              placeholder="搜索会话标题、项目或模型..."
+              className="w-full min-h-[36px] rounded-xl bg-black/25 border border-white/15 pl-8 pr-8 text-xs focus:outline-none focus:border-sky-400"
+            />
+            {drawerSearch && (
+              <button
+                type="button"
+                onClick={() => setDrawerSearch('')}
+                className="w-6 h-6 rounded-lg hover:bg-white/10 flex items-center justify-center absolute right-1.5 top-1/2 -translate-y-1/2"
+                aria-label="清空搜索"
+              >
+                <X className="w-3.5 h-3.5 opacity-75" />
+              </button>
+            )}
           </div>
 
           {syncSummary && (
@@ -1053,40 +1211,85 @@ export function ChatWorkbench({
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto obsidian-scroll space-y-4">
+          <div className="flex-1 overflow-y-auto obsidian-scroll space-y-2.5 pr-0.5">
             {projects.map((proj) => {
               const list = groupedSessions.byProject.get(proj.id) || [];
+              const searching = Boolean(drawerSearch.trim());
+              if (searching && list.length === 0) return null;
+              const isCollapsed = !searching && Boolean(collapsedGroups[proj.id]);
+              const runningCount = list.filter((s) => s.app_status === 'running').length;
+              const hasActiveSession = list.some((s) => s.id === activeSession?.id);
               return (
-                <div key={proj.id} className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-1.5 px-1">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-semibold text-xs text-sky-200 truncate">
-                        <FolderOpen className="w-3.5 h-3.5 shrink-0 text-sky-400" />
-                        <span className="truncate">{proj.name}</span>
-                        {proj.is_bound && (
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">
-                            默认新建
+                <div
+                  key={proj.id}
+                  className="rounded-2xl bg-white/[0.03] border border-white/10 overflow-hidden"
+                >
+                  <div className="flex items-center justify-between gap-1 px-2 py-2 bg-white/[0.03]">
+                    <button
+                      type="button"
+                      onClick={() => toggleGroupCollapsed(proj.id)}
+                      aria-expanded={!isCollapsed}
+                      className="flex-1 min-w-0 flex items-start gap-1.5 text-left rounded-lg px-1 py-0.5 hover:bg-white/5 transition"
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight className="w-4 h-4 shrink-0 mt-0.5 opacity-75" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 shrink-0 mt-0.5 text-sky-300" />
+                      )}
+                      {isCollapsed ? (
+                        <FolderClosed className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-400/80" />
+                      ) : (
+                        <FolderOpen className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-400" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 font-semibold text-xs text-sky-200">
+                          <span className="truncate">{proj.name}</span>
+                          <span className="px-1.5 py-0.2 rounded-full bg-white/10 text-[10px] font-mono text-slate-200 shrink-0">
+                            {list.length}
                           </span>
+                          {runningCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/25 text-sky-200 text-[10px] shrink-0"
+                              title={`${runningCount} 个会话运行中`}
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full bg-sky-300 prism-pulse" />
+                              {runningCount}
+                            </span>
+                          )}
+                          {proj.is_bound && (
+                            <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 text-[10px] shrink-0">
+                              默认
+                            </span>
+                          )}
+                          {isCollapsed && hasActiveSession && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="包含当前会话" />
+                          )}
+                        </div>
+                        {!isCollapsed && proj.primary_folder && (
+                          <div className="text-[10px] opacity-55 font-mono truncate mt-0.5">{proj.primary_folder}</div>
                         )}
                       </div>
-                      {proj.primary_folder && (
-                        <div className="text-[10px] opacity-55 font-mono truncate">{proj.primary_folder}</div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
+                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
                       {!proj.is_bound && (
                         <button
                           type="button"
-                          onClick={() => handleSetDefaultProject(proj)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSetDefaultProject(proj);
+                          }}
                           className="p-1.5 rounded-lg hover:bg-white/10 opacity-70 hover:opacity-100"
-                          title="设为 Sidecar 默认新建项目"
+                          title="设为默认新建项目"
                         >
                           <Pin className="w-3.5 h-3.5" />
                         </button>
                       )}
                       <button
                         type="button"
-                        onClick={() => handleCreateSession(proj)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleCreateSession(proj);
+                        }}
                         className="p-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300"
                         title="在此项目新建对话"
                       >
@@ -1095,110 +1298,167 @@ export function ChatWorkbench({
                     </div>
                   </div>
 
-                  {list.length === 0 ? (
-                    <div className="text-[11px] opacity-50 px-2 py-1">暂无会话</div>
-                  ) : (
-                    list.map((s) => {
-                      const selected = s.id === activeSession?.id;
-                      const isCached = cachedIds.has(s.id);
-                      const mLabel = resolveDisplayLabel(modelFamilies, s.active_model || s.model);
-                      return (
-                        <div
-                          key={s.id}
-                          className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-xs border transition ${
-                            selected ? 'bg-sky-500/20 border-sky-400/40' : 'bg-white/5 border-transparent hover:bg-white/10'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await loadSessionDetail(s.id, s);
-                              drawerRef.current?.close();
-                            }}
-                            className="flex-1 min-w-0 text-left space-y-1"
-                          >
-                            <div className="font-medium truncate text-sm">{s.title}</div>
-                            <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
-                              {s.app_status === 'running' && (
-                                <span className="px-1.5 py-0.5 rounded bg-sky-500/25 text-sky-200">运行中</span>
-                              )}
-                              {mLabel && (
-                                <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 truncate max-w-[140px]">
-                                  {mLabel}
-                                </span>
-                              )}
-                              {isCached && (
-                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200">已缓存</span>
-                              )}
-                              <span className="opacity-60">{s.message_count} 条</span>
+                  {!isCollapsed && (
+                    <div className="p-1.5 space-y-1.5 border-t border-white/5">
+                      {list.length === 0 ? (
+                        <div className="text-[11px] opacity-50 px-2 py-1.5">暂无会话</div>
+                      ) : (
+                        list.map((s) => {
+                          const selected = s.id === activeSession?.id;
+                          const isCached = cachedIds.has(s.id);
+                          const mLabel = resolveDisplayLabel(modelFamilies, s.model || s.active_model || '');
+                          return (
+                            <div
+                              key={s.id}
+                              className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs border transition ${
+                                selected
+                                  ? 'bg-sky-500/20 border-sky-400/40'
+                                  : 'bg-white/[0.04] border-transparent hover:bg-white/10'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await loadSessionDetail(s.id, s);
+                                  drawerRef.current?.close();
+                                }}
+                                className="flex-1 min-w-0 text-left space-y-1"
+                              >
+                                <div className="font-medium truncate text-[13px]">{s.title}</div>
+                                <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                                  {s.app_status === 'running' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-sky-500/25 text-sky-200">运行中</span>
+                                  )}
+                                  {mLabel && (
+                                    <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 truncate max-w-[140px]">
+                                      {mLabel}
+                                    </span>
+                                  )}
+                                  {isCached && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200">已缓存</span>
+                                  )}
+                                  <span className="opacity-60">{s.message_count} 条</span>
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSession(s.id)}
+                                className="w-8 h-8 rounded-lg hover:bg-rose-500/20 text-rose-300 flex items-center justify-center shrink-0"
+                                aria-label="删除会话"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSession(s.id)}
-                            className="w-8 h-8 rounded-lg hover:bg-rose-500/20 text-rose-300 flex items-center justify-center shrink-0"
-                            aria-label="删除会话"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      );
-                    })
+                          );
+                        })
+                      )}
+                    </div>
                   )}
                 </div>
               );
             })}
 
-            {groupedSessions.outside.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-xs font-semibold opacity-65 px-1">项目外对话 / 待发送</div>
-                {groupedSessions.outside.map((s) => {
-                  const selected = s.id === activeSession?.id;
-                  const isLocal = s.source === 'antigravity_local';
-                  const isCached = cachedIds.has(s.id);
-                  return (
-                    <div
-                      key={s.id}
-                      className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-xs border transition ${
-                        selected ? 'bg-sky-500/20 border-sky-400/40' : 'bg-white/5 border-transparent hover:bg-white/10'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await loadSessionDetail(s.id, s);
-                          drawerRef.current?.close();
-                        }}
-                        className="flex-1 min-w-0 text-left space-y-1"
-                      >
-                        <div className="font-medium truncate text-sm">{s.title}</div>
-                        <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
-                          <span
-                            className={`px-1.5 py-0.5 rounded ${
-                              isLocal ? 'bg-violet-500/25 text-violet-200' : 'bg-sky-500/20 text-sky-200'
+            {groupedSessions.outside.length > 0 && (() => {
+              const searching = Boolean(drawerSearch.trim());
+              const isCollapsed = !searching && Boolean(collapsedGroups[OUTSIDE_GROUP_KEY]);
+              const runningCount = groupedSessions.outside.filter((s) => s.app_status === 'running').length;
+              const hasActiveSession = groupedSessions.outside.some((s) => s.id === activeSession?.id);
+              return (
+                <div className="rounded-2xl bg-white/[0.03] border border-white/10 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => toggleGroupCollapsed(OUTSIDE_GROUP_KEY)}
+                    aria-expanded={!isCollapsed}
+                    className="w-full flex items-center justify-between gap-2 px-3 py-2.5 bg-white/[0.03] hover:bg-white/[0.06] transition text-left"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0 text-xs font-semibold opacity-80">
+                      {isCollapsed ? (
+                        <ChevronRight className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 shrink-0 text-sky-300" />
+                      )}
+                      <span className="truncate">项目外对话 / 待发送</span>
+                      <span className="px-1.5 py-0.2 rounded-full bg-white/10 text-[10px] font-mono shrink-0">
+                        {groupedSessions.outside.length}
+                      </span>
+                      {runningCount > 0 && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/25 text-sky-200 text-[10px] shrink-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-sky-300 prism-pulse" />
+                          {runningCount}
+                        </span>
+                      )}
+                      {isCollapsed && hasActiveSession && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="包含当前会话" />
+                      )}
+                    </div>
+                  </button>
+
+                  {!isCollapsed && (
+                    <div className="p-1.5 space-y-1.5 border-t border-white/5">
+                      {groupedSessions.outside.map((s) => {
+                        const selected = s.id === activeSession?.id;
+                        const isLocal = s.source === 'antigravity_local';
+                        const isCached = cachedIds.has(s.id);
+                        const mLabel = resolveDisplayLabel(modelFamilies, s.model || s.active_model || '');
+                        return (
+                          <div
+                            key={s.id}
+                            className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs border transition ${
+                              selected
+                                ? 'bg-sky-500/20 border-sky-400/40'
+                                : 'bg-white/[0.04] border-transparent hover:bg-white/10'
                             }`}
                           >
-                            {isLocal ? '桌面版' : '手机新建'}
-                          </span>
-                          {isCached && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200">已缓存</span>
-                          )}
-                          <span className="opacity-60">{s.message_count} 条</span>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteSession(s.id)}
-                        className="w-8 h-8 rounded-lg hover:bg-rose-500/20 text-rose-300 flex items-center justify-center shrink-0"
-                        aria-label="删除会话"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await loadSessionDetail(s.id, s);
+                                drawerRef.current?.close();
+                              }}
+                              className="flex-1 min-w-0 text-left space-y-1"
+                            >
+                              <div className="font-medium truncate text-[13px]">{s.title}</div>
+                              <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded ${
+                                    isLocal ? 'bg-violet-500/25 text-violet-200' : 'bg-sky-500/20 text-sky-200'
+                                  }`}
+                                >
+                                  {isLocal ? '桌面版' : '手机新建'}
+                                </span>
+                                {mLabel && (
+                                  <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 truncate max-w-[120px]">
+                                    {mLabel}
+                                  </span>
+                                )}
+                                {isCached && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200">已缓存</span>
+                                )}
+                                <span className="opacity-60">{s.message_count} 条</span>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSession(s.id)}
+                              className="w-8 h-8 rounded-lg hover:bg-rose-500/20 text-rose-300 flex items-center justify-center shrink-0"
+                              aria-label="删除会话"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                  )}
+                </div>
+              );
+            })()}
+
+            {drawerSearch.trim() &&
+              groupedSessions.outside.length === 0 &&
+              projects.every((p) => (groupedSessions.byProject.get(p.id) || []).length === 0) && (
+                <div className="py-8 text-center text-xs opacity-60">没有匹配「{drawerSearch.trim()}」的会话</div>
+              )}
           </div>
         </div>
       </dialog>

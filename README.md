@@ -1,4 +1,4 @@
-# AgyPocket · 反重力随身远程终端（v2.1 开源版）
+# AgyPocket · 反重力随身远程终端（v2.2 开源版）
 
 > 用手机随时随地指挥电脑桌面版 **Antigravity**，并附带低延迟 Windows 远程桌面遥控台与原生 Android 扫码客户端。
 
@@ -7,9 +7,10 @@
 ## ✨ 核心特性
 
 - **Tab 1 — Antigravity 双向联动工作台**
-  - 通过官方插件机制（`agy-pocket-bridge` Sidecar + Hooks）无缝接管桌面版 Antigravity 对话，支持新建对话、已有对话续聊、模型与思考强度切换（Fork）、实时工具审批（`remote_smart` / `remote_all` / `desktop_only`）。
-  - **桌面输入框原生同步优先（`native_first`）**：续聊时优先同步注入桌面版 Antigravity 对话输入框，电脑端界面同步显示用户气泡，不可用时无感回退 Sidecar。
-  - **完整气泡保真同步**：`local_sync` v3 同时解析 `USER_INPUT` 与 `agentapi send-message` 产生的用户 `SYSTEM_MESSAGE`，同时精准过滤内部提示与子智能体消息。
+  - 通过官方插件机制（`agy-pocket-bridge` v1.1 Sidecar + Hooks）无缝接管桌面版 Antigravity（适配 **v2.39+**），支持新建对话、已有对话续聊、实时工具审批（`remote_smart` / `remote_all` / `desktop_only`）。
+  - **Antigravity v2.39+ 原生 `--as-user` 与原地切模型**：已有对话续聊自动走官方 Sidecar `agentapi send-message --as-user [--model=...]`，电脑桌面原生显示真实用户气泡、支持**同会话原地切换模型与思考强度**（同时也保留同项目 Fork 新开续聊），锁屏或窗口最小化期间无需抢占焦点和剪贴板；旧版桌面自动兼容回退。
+  - **共享项目会话分组折叠与搜索**：左侧抽屉按 Antigravity 项目分组展示会话，支持点击项目头**折叠/展开并持久化记忆状态**、显示各项目会话数与运行中状态指示、「一键全折 / 全展」以及按标题/项目/模型关键词实时搜索。
+  - **精准气泡同步与 O(1) 极速监听**：`local_sync` v4 严格过滤内部子智能体（Subagent）与已中止会话（自动清理旧缓存残留），并将活跃会话监听升级为 O(1) 定点单查 + SQLite WAL 感知模型缓存，彻底消除历史会话增多后的轮询卡顿。
 
 - **Tab 2 — 桌面遥控台交互与鼠标高阶操控**
   - **自由留白拖动（`free_margin`）与自动边缘对齐（`edge_snap`）**：默认 1.0x 下即可拖动画布，手指在暗色点阵留白区起手也能将准星精确推到屏幕 `0.0 / 1.0` 边角（任务栏、关闭按钮、开始菜单）。

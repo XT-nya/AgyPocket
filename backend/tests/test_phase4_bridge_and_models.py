@@ -413,7 +413,15 @@ def test_bridge_client_loopback_calls(tmp_path: Path):
                 self.send_response(403)
                 self.end_headers()
                 return
-            body = json.dumps({"ok": True, "agentapi_available": True}).encode("utf-8")
+            body = json.dumps(
+                {
+                    "ok": True,
+                    "bridge_version": "1.1.0",
+                    "agentapi_available": True,
+                    "supports_as_user": True,
+                    "supports_send_model": True,
+                }
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -460,6 +468,9 @@ def test_bridge_client_loopback_calls(tmp_path: Path):
         st = asyncio.run(client_obj.get_status())
         assert st["sidecar_running"] is True
         assert st["agentapi_available"] is True
+        assert st["supports_as_user"] is True
+        assert st["supports_send_model"] is True
+        assert st["bridge_version"] == "1.1.0"
 
         nc = asyncio.run(
             client_obj.new_conversation(
@@ -471,6 +482,87 @@ def test_bridge_client_loopback_calls(tmp_path: Path):
         assert nc["conversation_id"] == "11111111-2222-3333-4444-555555555555"
         assert captured[0][2]["project_id"] == "proj-123"
         assert captured[0][2]["model"] == "gemini-4-neon-high"
+
+        sm = asyncio.run(
+            client_obj.send_message(
+                conversation_id="11111111-2222-3333-4444-555555555555",
+                prompt="follow up",
+                project_id="proj-123",
+                model="gemini-4-neon-xhigh",
+                as_user=True,
+            )
+        )
+        assert sm["ok"] is True
+        assert captured[1][1] == "/send-message"
+        assert captured[1][2]["as_user"] is True
+        assert captured[1][2]["model"] == "gemini-4-neon-xhigh"
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_model_slug_resolution_and_native_as_user_dispatch(isolated_env: Path, monkeypatch):
+    from app.agy import live_watcher
+    from app.agy.models_catalog import ModelCatalogService
+    from app.agy.sessions import session_store
+
+    cat = ModelCatalogService()
+    cat._families = parse_agy_models_output(
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+        "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
+    )
+    assert cat.resolve_model_slug("Gemini 4 Neon (XHigh)") == "gemini-4-neon-xhigh"
+    assert cat.resolve_model_slug("gemini-4-hydrogen-medium") == "gemini-4-hydrogen-medium"
+    assert cat.resolve_model_slug("Unknown Label With Spaces") == ""
+
+    # Verify live_watcher uses Sidecar --as-user + --model without calling UIA
+    monkeypatch.setattr(live_watcher, "model_catalog_service", cat)
+    sess = session_store.upsert_synced_session(
+        agy_conv_id="conv-native-user-1",
+        title="测试原生续聊",
+        workspace_dir="",
+        messages=[],
+        sync_fingerprint="v4:1",
+        step_count=1,
+        updated_at=100.0,
+        project_id="proj-abc",
+        active_model="Gemini 4 Hydrogen (Medium)",
+    )
+    session_store.update_session(sess.id, model="gemini-4-neon-xhigh")
+
+    sent_calls: list[dict] = []
+
+    async def fake_status():
+        return {
+            "sidecar_running": True,
+            "supports_as_user": True,
+            "supports_send_model": True,
+            "bound_project_id": "proj-abc",
+        }
+
+    async def fake_send_message(**kwargs):
+        sent_calls.append(kwargs)
+        return {"ok": True, "dispatched_as_user": True, "model": kwargs.get("model", "")}
+
+    def uia_should_not_run(*_a, **_kw):
+        raise AssertionError("UIA composer must not run when Sidecar supports --as-user")
+
+    async def noop_sync(*_a, **_kw):
+        return "running"
+
+    monkeypatch.setattr(live_watcher.bridge_client, "get_status", fake_status)
+    monkeypatch.setattr(live_watcher.bridge_client, "send_message", fake_send_message)
+    monkeypatch.setattr(live_watcher, "try_send_via_desktop_ui", uia_should_not_run)
+
+    coord = live_watcher.DesktopLiveCoordinator()
+    monkeypatch.setattr(coord, "_sync_once", noop_sync)
+    monkeypatch.setattr(coord, "ensure_watching", lambda *_a, **_kw: None)
+
+    asyncio.run(coord.send_prompt(session_id=sess.id, prompt="切模型继续", model_id="gemini-4-neon-xhigh"))
+    assert len(sent_calls) == 1
+    assert sent_calls[0]["as_user"] is True
+    assert sent_calls[0]["model"] == "gemini-4-neon-xhigh"
+    updated = session_store.get_session(sess.id)
+    assert updated is not None
+    assert updated.active_model == "gemini-4-neon-xhigh"
+    assert updated.model == ""

@@ -248,7 +248,7 @@ def test_media_sticker_and_file_link_rewriting(isolated_env: Path, tmp_path: Pat
     t_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
 
     aligned = local_sync.align_local_sessions({})
-    assert aligned["items"][0]["fingerprint"].startswith("v3:")
+    assert aligned["items"][0]["fingerprint"].startswith("v4:")
 
     pulled = local_sync.pull_local_sessions([conv_id], {})
     msgs = pulled["synced_sessions"][0]["messages"]
@@ -353,3 +353,112 @@ def test_parse_agentapi_system_message_and_filter_noise(isolated_env: Path, tmp_
     assert msgs[2].id == "agy-su-6"
     assert msgs[2].content == "第二轮手机发来的消息\n包含第二行正文"
     assert msgs[3].content == "第二轮回复完成"
+
+
+def test_subagent_and_killed_never_leak_and_o1_snapshot(isolated_env: Path, tmp_path: Path, monkeypatch):
+    from app.agy.sessions import session_store
+
+    agy_root = tmp_path / "antigravity"
+    agy_root.mkdir(parents=True, exist_ok=True)
+    main_id = "conv-main-aaaa"
+    outside_id = "conv-outside-bbbb"
+    sub_id = "conv-subagent-cccc"
+    killed_id = "conv-killed-dddd"
+
+    db_path = agy_root / "conversation_summaries.db"
+    con = sqlite3.connect(db_path)
+    con.execute(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            killed INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    con.executemany(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (main_id, "主任务会话", 6, "2026-12-11 10:00:00+00:00", "", "", "proj-1", "CASCADE_RUN_STATUS_IDLE", 0, 0),
+            (
+                outside_id,
+                "独立对话",
+                2,
+                "2026-12-11 09:00:00+00:00",
+                "",
+                "",
+                "outside-of-project",
+                "CASCADE_RUN_STATUS_IDLE",
+                0,
+                0,
+            ),
+            (sub_id, "", 4, "2026-12-11 10:01:00+00:00", "", main_id, "proj-1", "CASCADE_RUN_STATUS_IDLE", 0, 0),
+            (killed_id, "已中止会话", 1, "2026-12-11 08:00:00+00:00", "", "", "proj-1", "CASCADE_RUN_STATUS_IDLE", 0, 1),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    # Write brain transcripts for ALL four — subagent & killed must still NOT leak back!
+    for cid, text in [
+        (main_id, "主任务输入"),
+        (outside_id, "独立输入"),
+        (sub_id, "子智能体内部指令"),
+        (killed_id, "已杀死会话输入"),
+    ]:
+        logs = agy_root / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "transcript.jsonl").write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-11T10:00:00Z",
+                    "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    # Seed a stale leaked subagent into server sessions.json
+    leaked_sess = session_store.upsert_synced_session(
+        agy_conv_id=sub_id,
+        title="反重力会话 leaked",
+        workspace_dir="",
+        messages=[],
+        sync_fingerprint="v3:old",
+        step_count=0,
+        updated_at=1.0,
+    )
+
+    monkeypatch.setattr(local_sync, "get_default_antigravity_roots", lambda: [agy_root])
+
+    aligned = local_sync.align_local_sessions({})
+    ids = {item["conversation_id"] for item in aligned["items"]}
+    assert ids == {main_id, outside_id}
+    assert leaked_sess.id in aligned["pruned_session_ids"]
+    assert session_store.find_by_agy_conversation_id(sub_id) is None
+
+    outside_item = next(x for x in aligned["items"] if x["conversation_id"] == outside_id)
+    assert outside_item["project_id"] == ""
+
+    # Verify get_single_conversation_snapshot is O(1) and never triggers full scan_local_antigravity_index
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("get_single_conversation_snapshot must not call full scan")
+
+    monkeypatch.setattr(local_sync, "scan_local_antigravity_index", _boom)
+    snap_idx, snap_msgs = local_sync.get_single_conversation_snapshot(main_id)
+    assert snap_idx is not None
+    assert snap_idx.title == "主任务会话"
+    assert snap_idx.project_id == "proj-1"
+    assert snap_msgs is not None and len(snap_msgs) == 1
+    assert snap_msgs[0].content == "主任务输入"

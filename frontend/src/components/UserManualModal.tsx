@@ -92,6 +92,9 @@ export function UserManualModal({ open, onClose }: UserManualModalProps) {
             <p className="opacity-80">
               使用原生 Android App 扫码可自动记住设备名称、连接模式（固定/临时）与自签 HTTPS 指纹，并自动完成免密登录；也可直接在手机浏览器打开配对链接。
             </p>
+            <p className="opacity-80">
+              <strong>工作台效率技巧（v2.2+）</strong>：左上角抽屉支持<strong>按项目折叠/展开会话</strong>（记住折叠状态、支持一键全折/全展与关键词搜索），并适配 Antigravity v2.39+ 官方 Sidecar <code className="font-mono">--as-user --model</code>，锁屏后台也可原生续聊与原地切换模型。
+            </p>
           </section>
 
           <section className="glass-panel rounded-2xl p-3.5 space-y-1.5">
