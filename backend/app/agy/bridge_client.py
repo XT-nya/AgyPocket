@@ -165,6 +165,9 @@ class BridgeClient:
             "detail": detail,
         }
 
+    async def list_models(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._request_sync, "GET", "/models", None, 14.0)
+
     async def new_conversation(
         self,
         prompt: str,

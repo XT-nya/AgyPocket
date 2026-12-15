@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { MessageSquareCode, MonitorSmartphone, Settings2, ShieldAlert } from 'lucide-react';
 import {
   api,
@@ -70,6 +70,11 @@ export function App() {
   const [remotePrefs, setRemotePrefs] = useState<RemotePrefs>(loadRemotePrefs);
   const [toast, setToast] = useState('');
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const chatBackHandlerRef = useRef<(() => boolean) | null>(null);
+
+  const registerChatBackHandler = useCallback((fn: () => boolean) => {
+    chatBackHandlerRef.current = fn;
+  }, []);
 
   useEffect(() => {
     applyDisplayPrefs(displayPrefs);
@@ -139,7 +144,8 @@ export function App() {
     try {
       const cat = await api.listModels(force);
       setModelFamilies(cat.families || []);
-      setModelsError(cat.error || '');
+      const rawErr = (cat.error || '').trim().replace(/^获取模型列表失败[:：]\s*$/, '');
+      setModelsError(rawErr);
     } catch (err) {
       setModelsError(err instanceof Error ? err.message : '拉取模型清单失败');
     } finally {
@@ -187,6 +193,57 @@ export function App() {
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  // Sliding session renewal on foreground resume and every 30 minutes
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    let lastRenewAt = Date.now();
+    const maybeRenew = () => {
+      const now = Date.now();
+      if (now - lastRenewAt < 5 * 60 * 1000) return;
+      lastRenewAt = now;
+      api.renewSession().catch(() => {});
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') maybeRenew();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    const timer = window.setInterval(maybeRenew, 30 * 60 * 1000);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.clearInterval(timer);
+    };
+  }, [auth?.authenticated]);
+
+  // Android WebView hardware/gesture Back key bridge: close top overlay first, else let Android show double-tap exit
+  useEffect(() => {
+    const win = window as unknown as { __agyPocketHandleBack?: () => 'handled' | 'exit' };
+    win.__agyPocketHandleBack = () => {
+      if (chatBackHandlerRef.current && chatBackHandlerRef.current()) {
+        return 'handled';
+      }
+      if (manualOpen) {
+        setManualOpen(false);
+        return 'handled';
+      }
+      if (modelPickerOpen) {
+        setModelPickerOpen(false);
+        return 'handled';
+      }
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return 'handled';
+      }
+      if (desktopFullscreen) {
+        setDesktopFullscreen(false);
+        return 'handled';
+      }
+      return 'exit';
+    };
+    return () => {
+      delete win.__agyPocketHandleBack;
+    };
+  }, [manualOpen, modelPickerOpen, settingsOpen, desktopFullscreen]);
 
   const handleCyclePermission = async () => {
     if (!settings) return;
@@ -359,6 +416,7 @@ export function App() {
             onSwitchToDesktop={() => setActiveTab('desktop')}
             onOpenSettings={() => setSettingsOpen(true)}
             onToast={showToast}
+            registerBackHandler={registerChatBackHandler}
           />
         </div>
         {activeTab === 'desktop' && (

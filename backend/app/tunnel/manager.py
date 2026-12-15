@@ -243,7 +243,7 @@ class TunnelManager:
                     self._status = "running"
                     self._last_error = ""
                     ready_event.set()
-                elif "registered tunnel connection" in lower:
+                elif "registered tunnel connection" in lower and "unregistered" not in lower:
                     self._connected = True
                     self._last_error = ""
                     if self._mode == "named" or self._public_url:
@@ -251,7 +251,7 @@ class TunnelManager:
                     if self._mode == "named":
                         ready_event.set()
                 elif "unregister" in lower or "lost connection" in lower:
-                    self._connected = False
+                    # One transport may fail while other cloudflared connections remain healthy.
                     self._last_error = line[-240:]
                 elif _is_error_line(line):
                     self._last_error = line[-240:]
@@ -271,7 +271,7 @@ class TunnelManager:
             if ok:
                 failures = 0
                 self._connected = True
-                if self._status == "degraded":
+                if self._status == "degraded" or (self._mode == "named" and self._status == "starting"):
                     self._status = "running"
                     self._last_error = ""
             else:

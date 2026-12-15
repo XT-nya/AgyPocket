@@ -14,12 +14,22 @@ from pydantic import BaseModel, Field
 from app.config import PermissionTier, get_data_dir, load_settings
 
 
+SILENCE_SECONDS = 300
+
+
 class ChatMessage(BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     role: str  # "user" | "assistant" | "system"
     content: str = ""
     thought: str = ""
     cards: list[dict[str, Any]] = Field(default_factory=list)
+    timeline: list[dict[str, Any]] = Field(default_factory=list)
+    media: list[dict[str, str]] = Field(default_factory=list)
+    started_at: float = 0.0
+    finished_at: float = 0.0
+    work_duration_sec: float = 0.0
+    step_count: int = 0
+    tool_count: int = 0
     timestamp: float = Field(default_factory=time.time)
     status: str = "done"  # "streaming" | "done" | "error" | "aborted"
 
@@ -43,6 +53,16 @@ class ChatSession(BaseModel):
     messages: list[ChatMessage] = Field(default_factory=list)
 
 
+def sync_message_status(messages: list[ChatMessage], status: str) -> None:
+    for msg in messages:
+        if msg.role != "assistant":
+            continue
+        if status == "running" and msg is messages[-1] and msg.status == "done":
+            msg.status = "streaming"
+        elif msg.status in {"running", "streaming"} and (status != "running" or msg is not messages[-1]):
+            msg.status = "error" if status == "error" else "done"
+
+
 class SessionStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -56,9 +76,25 @@ class SessionStore:
             return []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            return [ChatSession(**item) for item in raw]
+            sessions = [ChatSession(**item) for item in raw]
         except Exception:
             return []
+
+        changed = False
+        for session in sessions:
+            if not session.agy_conversation_id:
+                continue
+            if session.app_status == "running" and time.time() - session.updated_at > SILENCE_SECONDS:
+                session.app_status = "idle"
+                changed = True
+            if session.app_status != "running" and any(
+                m.role == "assistant" and m.status in {"running", "streaming"} for m in session.messages
+            ):
+                sync_message_status(session.messages, session.app_status)
+                changed = True
+        if changed:
+            self._write_all_unlocked(sessions)
+        return sessions
 
     def _write_all_unlocked(self, sessions: list[ChatSession]) -> None:
         path = self._path()
@@ -136,6 +172,8 @@ class SessionStore:
                             data[k] = v
                     data["updated_at"] = time.time()
                     updated = ChatSession(**data)
+                    if "app_status" in updates:
+                        sync_message_status(updated.messages, updated.app_status)
                     sessions[idx] = updated
                     self._write_all_unlocked(sessions)
                     return updated
@@ -237,6 +275,7 @@ class SessionStore:
         active_model: str = "",
         app_status: str = "idle",
     ) -> ChatSession:
+        sync_message_status(messages, app_status)
         now = time.time()
         settings = load_settings()
         with self._lock:

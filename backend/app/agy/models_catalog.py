@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
+from app.agy.bridge_client import bridge_client
 from app.agy.runner import build_agy_subprocess_env
 from app.config import find_agy_binary, get_data_dir, load_settings
 
@@ -45,15 +47,33 @@ def parse_agy_models_output(raw_text: str) -> list[dict[str, Any]]:
     families_map: dict[str, dict[str, Any]] = {}
     orchestrator_planners: list[dict[str, str]] = []
 
-    for raw_line in (raw_text or "").splitlines():
+    text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw_text or "").strip().lstrip("\ufeff")
+    if text.startswith(("[", "{")):
+        try:
+            rows = json.loads(text)
+            if isinstance(rows, dict):
+                rows = rows.get("models", [])
+            text = "\n".join(
+                f"{row.get('modelId') or row.get('id') or row.get('model_id') or row.get('slug') or ''}\t"
+                f"{row.get('displayName') or row.get('display_name') or row.get('label') or row.get('name') or ''}"
+                for row in rows if isinstance(row, dict) and not row.get("disabled")
+                and row.get("isAvailable") is not False and not row.get("isHidden")
+            )
+        except (ValueError, TypeError):
+            return []
+    seen = set()
+    for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or line.lower().startswith("fetching") or "\t" not in line:
+        parts = re.split(r"\t+| {2,}", line, maxsplit=1)
+        if len(parts) != 2:
             continue
-        slug, display = line.split("\t", 1)
-        slug = slug.strip()
-        display = display.strip()
-        if not slug:
+        slug, display = (part.strip() for part in parts)
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{1,100}", slug) or slug in seen:
             continue
+        if slug.lower() in {"id", "model", "slug", "fetching", "error", "warning", "usage"}:
+            continue
+        seen.add(slug)
+        display = display or slug
 
         orch_m = ORCHESTRATOR_RE.match(slug)
         if orch_m:
@@ -151,6 +171,9 @@ def parse_agy_models_output(raw_text: str) -> list[dict[str, Any]]:
                 chosen = medium or high or fam["efforts"][0]
                 fam["default_model_id"] = chosen["model_id"]
                 fam["default_effort"] = chosen["effort"]
+        fam["short_name"] = re.sub(r"^(Gemini [0-9.]+ |Claude )", "", fam["display_name"])
+        for item in fam["efforts"] + fam["planners"]:
+            item["short_name"] = f'{fam["short_name"]} · {item["label"]}'
         out.append(fam)
     return out
 
@@ -162,7 +185,7 @@ class ModelCatalogService:
         self.ttl_seconds = ttl_seconds
         self._families: list[dict[str, Any]] = []
         self._fetched_at: float = 0.0
-        self._last_error: str = ""
+        self._retry_after = 0.0
         self._lock = asyncio.Lock()
 
     def _cache_path(self) -> Path:
@@ -175,7 +198,12 @@ class ModelCatalogService:
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
             fams = raw.get("families")
-            if isinstance(fams, list) and fams:
+            if isinstance(fams, list) and fams and all(
+                isinstance(f, dict) and f.get("family_id") and f.get("default_model_id")
+                and isinstance(f.get("efforts"), list) and isinstance(f.get("planners"), list)
+                and all(isinstance(i, dict) and i.get("model_id") for i in f["efforts"] + f["planners"])
+                for f in fams
+            ):
                 self._families = fams
                 self._fetched_at = float(raw.get("fetched_at") or 0.0)
                 return True
@@ -201,64 +229,73 @@ class ModelCatalogService:
         except Exception:
             pass
 
+    async def _fetch_cli(self) -> list[dict[str, Any]]:
+        binary = find_agy_binary(load_settings().agy_path)
+        if not binary:
+            raise RuntimeError("未找到 agy CLI，请检查安装路径")
+        # Windows SelectorEventLoop has no asyncio subprocess transport.
+        proc = await asyncio.to_thread(
+            subprocess.run, [binary, "models"], env=build_agy_subprocess_env(),
+            capture_output=True, timeout=20, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode:
+            raise RuntimeError(f"agy models 退出码 {proc.returncode}，请检查登录与网络")
+        return parse_agy_models_output(proc.stdout.decode("utf-8-sig", "replace"))
+
+    async def _fetch_bridge(self) -> list[dict[str, Any]]:
+        response = await bridge_client.list_models()
+        return parse_agy_models_output(response.get("stdout") or json.dumps(response.get("models", [])))
+
+    def _local_models(self) -> list[dict[str, Any]]:
+        path = Path.home() / ".gemini" / "config" / "config.json"
+        try:
+            config = json.loads(path.read_text(encoding="utf-8-sig"))
+            rows = config.get("availableModels") or config.get("modelOptions") or config.get("models")
+            return parse_agy_models_output(json.dumps(rows)) if isinstance(rows, list) else []
+        except (OSError, ValueError, AttributeError):
+            return []
+
+    def _result(self, source: str, diagnostic: str = "") -> dict[str, Any]:
+        for fam in self._families:
+            fam.setdefault("short_name", fam.get("display_name") or fam["family_id"])
+            for item in (fam.get("efforts") or []) + (fam.get("planners") or []):
+                item.setdefault("short_name", item.get("display_name") or item["model_id"])
+        return {
+            "families": self._families, "fetched_at": self._fetched_at,
+            "cached": source == "cache", "source": source,
+            "error": None if self._families else diagnostic.strip() or "未获取到可用模型，请检查 agy 登录与网络",
+        }
+
     async def get_catalog(self, force_refresh: bool = False) -> dict[str, Any]:
         async with self._lock:
             now = time.time()
-            if not self._families and not force_refresh:
+            if not self._families:
                 self._load_disk_cache()
-
-            if self._families and not force_refresh and (now - self._fetched_at) < self.ttl_seconds:
-                return {
-                    "families": self._families,
-                    "fetched_at": self._fetched_at,
-                    "cached": True,
-                    "error": self._last_error,
-                }
-
-            settings = load_settings()
-            agy_bin = find_agy_binary(settings.agy_path)
-            if not agy_bin:
-                self._last_error = "未找到 agy.exe，无法拉取实时模型列表"
-                return {
-                    "families": self._families,
-                    "fetched_at": self._fetched_at,
-                    "cached": bool(self._families),
-                    "error": self._last_error,
-                }
-
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    agy_bin,
-                    "models",
-                    env=build_agy_subprocess_env(),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
-                stdout_s = stdout_b.decode("utf-8", errors="replace")
-                stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
-                parsed = parse_agy_models_output(stdout_s)
-                if parsed:
-                    self._families = parsed
-                    self._fetched_at = time.time()
-                    self._last_error = ""
-                    self._save_disk_cache()
-                    return {
-                        "families": self._families,
-                        "fetched_at": self._fetched_at,
-                        "cached": False,
-                        "error": "",
-                    }
-                self._last_error = stderr_s or "agy models 未返回有效模型列表（请确认已完成登录）"
-            except Exception as exc:
-                self._last_error = f"获取模型列表失败: {exc}"
-
-            return {
-                "families": self._families,
-                "fetched_at": self._fetched_at,
-                "cached": bool(self._families),
-                "error": self._last_error,
-            }
+            if self._families and not force_refresh and (
+                now - self._fetched_at < self.ttl_seconds or now < self._retry_after
+            ):
+                return self._result("cache")
+            errors = []
+            for source, fetch in (("cli", self._fetch_cli), ("bridge", self._fetch_bridge)):
+                try:
+                    parsed = await fetch()
+                    if not parsed:
+                        raise ValueError("未返回有效模型，请检查登录状态或输出格式")
+                except Exception as exc:
+                    reason = "请求超时，请检查网络和代理" if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else str(exc).strip() or type(exc).__name__
+                    errors.append(f"{source}: {reason}")
+                    continue
+                self._families = parsed
+                self._fetched_at = time.time()
+                self._retry_after = 0
+                self._save_disk_cache()
+                return self._result(source)
+            self._retry_after = time.time() + 60
+            if self._families:
+                return self._result("cache")
+            self._families = self._local_models()
+            return self._result("local" if self._families else "unavailable", "；".join(errors))
 
     def resolve_display_label(self, model_id: str) -> str:
         target = (model_id or "").strip()
@@ -288,7 +325,7 @@ class ModelCatalogService:
         for fam in self._families:
             def_id = str(fam.get("default_model_id") or "").strip()
             disp = str(fam.get("display_name") or "").strip()
-            if def_id and (def_id.lower() == low or (disp and disp.lower() == low and not fam.get("efforts") and not fam.get("planners"))):
+            if def_id and low in {def_id.lower(), disp.lower(), fam.get("family_id", "").lower()}:
                 return def_id
             for eff in fam.get("efforts") or []:
                 mid = str(eff.get("model_id") or "").strip()

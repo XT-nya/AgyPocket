@@ -88,9 +88,15 @@ def test_pair_login_brute_force_and_revoke_all(client: TestClient):
     assert r_pair.headers["location"] == "/"
     assert phone.get("/api/auth/status").json()["authenticated"] is True
 
-    # Replaying same pairing token fails
+    # In fixed mode, pair links remain reusable until reset or revoke-all
     r_replay = TestClient(client.app).get(pair_path, follow_redirects=False)
-    assert r_replay.status_code == 401
+    assert r_replay.status_code == 302
+
+    # Explicitly rotating pair token invalidates old link for fresh clients
+    renew_res = client.post("/api/auth/pair-token?reset=true", headers={"X-CSRF-Token": csrf})
+    assert renew_res.status_code == 200
+    r_after_reset = TestClient(client.app).get(pair_path, follow_redirects=False)
+    assert r_after_reset.status_code == 401
 
     # Revoke-all immediately invalidates the phone session
     assert client.post("/api/auth/revoke-all", headers={"X-CSRF-Token": csrf}).status_code == 200
@@ -171,8 +177,10 @@ def test_websocket_auth_and_origin_check(client: TestClient):
     except Exception:
         pass
 
-    # Valid same-origin WS succeeds
+    # Valid same-origin WS succeeds (receives initial session_snapshot, then responds to ping)
     with client.websocket_connect("/ws/chat", headers={"Origin": "http://testserver"}) as ws:
+        initial = ws.receive_json()
+        assert initial["type"] == "session_snapshot"
         ws.send_json({"type": "ping"})
         assert ws.receive_json() == {"type": "pong"}
 

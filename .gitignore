@@ -1,5 +1,6 @@
 bin/*.exe
 config/auth.json
+config/device_sessions.json
 config/settings.json
 config/sessions.*
 config/internal_hook_secret.json

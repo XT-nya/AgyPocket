@@ -233,11 +233,14 @@ export function ModelEffortPicker({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto obsidian-scroll p-4 space-y-4 text-xs">
-          {error && (
-            <div className="rounded-xl bg-rose-500/15 border border-rose-400/35 px-3 py-2 text-rose-200">
-              {error}
-            </div>
-          )}
+          {(() => {
+            const cleanErr = (error || '').trim().replace(/^获取模型列表失败[:：]\s*$/, '');
+            return cleanErr ? (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-400/35 px-3 py-2 text-rose-200">
+                {cleanErr}
+              </div>
+            ) : null;
+          })()}
 
           {families.length === 0 ? (
             <div className="py-8 text-center opacity-70">

@@ -93,7 +93,10 @@ export function UserManualModal({ open, onClose }: UserManualModalProps) {
               使用原生 Android App 扫码可自动记住设备名称、连接模式（固定/临时）与自签 HTTPS 指纹，并自动完成免密登录；也可直接在手机浏览器打开配对链接。
             </p>
             <p className="opacity-80">
-              <strong>工作台效率技巧（v2.2+）</strong>：左上角抽屉支持<strong>按项目折叠/展开会话</strong>（记住折叠状态、支持一键全折/全展与关键词搜索），并适配 Antigravity v2.39+ 官方 Sidecar <code className="font-mono">--as-user --model</code>，锁屏后台也可原生续聊与原地切换模型。
+              <strong>工作台效率技巧（v2.2–v2.3）</strong>：左上角抽屉支持<strong>按项目折叠/展开会话</strong>（记住折叠状态、支持一键全折/全展与关键词搜索），并适配 Antigravity v2.39+ 官方 Sidecar <code className="font-mono">--as-user --model</code>，锁屏后台也可原生续聊与原地切换模型；对话页支持<strong>工作时间轴折叠分组</strong>、<strong>全屏可缩放图片灯箱</strong>与 <code className="font-mono">agy-meme v2</code> 表情渲染。
+            </p>
+            <p className="opacity-80">
+              <strong>长效登录与返回手势（v2.3+）</strong>：设备登录支持 <strong>30 天滑动续期</strong>且服务重启不掉线；固定模式（Fixed）下配对二维码可复用，临时模式（Temp）仍为 2 分钟一次性消费；Android 端按返回键会按层级依次关闭灯箱/抽屉/弹窗，最后双击退出。
             </p>
           </section>
 

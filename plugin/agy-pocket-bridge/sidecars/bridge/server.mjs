@@ -38,7 +38,7 @@ const RUNTIME_FILE = path.join(DATA_DIR, 'bridge_runtime.json');
 const CONFIG_FILE = path.join(os.homedir(), '.gemini', 'config', 'config.json');
 const AUTH_TOKEN = crypto.randomBytes(32).toString('hex');
 const STARTED_AT = Date.now() / 1000;
-const BRIDGE_VERSION = '1.1.0';
+const BRIDGE_VERSION = '1.2.0';
 let cachedCapabilities = null;
 
 function atomicWriteJson(filePath, payload) {
@@ -300,6 +300,20 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'GET' && reqUrl.pathname === '/models') {
+      const local = path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe');
+      const binary = process.env.AGY_CLI_EXE || (fs.existsSync(local) ? local : 'agy');
+      const stdout = await new Promise((resolve, reject) => {
+        execFile(binary, ['models'], { windowsHide: true, timeout: 12000, maxBuffer: 1024 * 1024 },
+          (err, output) => {
+            if (err) reject(new Error(err.killed ? 'agy models timed out' : 'agy models failed, check CLI sign-in'));
+            else resolve(output);
+          });
+      });
+      sendJson(res, 200, { ok: true, stdout });
+      return;
+    }
+
     if (req.method === 'POST' && reqUrl.pathname === '/new-conversation') {
       const body = await readJsonBody(req);
       let prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
@@ -440,7 +454,7 @@ server.listen(0, '127.0.0.1', async () => {
 
 function shutdown() {
   try {
-    if (fs.existsSync(RUNTIME_FILE)) {
+    if (fs.existsSync(RUNTIME_FILE) && JSON.parse(fs.readFileSync(RUNTIME_FILE, "utf8")).pid === process.pid) {
       fs.unlinkSync(RUNTIME_FILE);
     }
   } catch {

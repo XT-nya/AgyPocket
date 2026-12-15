@@ -17,6 +17,9 @@ export interface AuthStatus {
   is_loopback: boolean;
   device_name?: string;
   connection_mode?: 'fixed' | 'temp';
+  device_token?: string | null;
+  csrf_token?: string | null;
+  expires_in?: number;
 }
 
 export interface SettingsData {
@@ -58,6 +61,7 @@ export interface ModelEffortTier {
   label: string;
   model_id: string;
   display_name: string;
+  short_name?: string;
 }
 
 export interface ModelPlannerOption {
@@ -70,6 +74,7 @@ export interface ModelPlannerOption {
 export interface ModelFamily {
   family_id: string;
   display_name: string;
+  short_name?: string;
   provider: string;
   adjustable: boolean;
   default_model_id: string;
@@ -83,7 +88,12 @@ export interface ModelsCatalogResponse {
   families: ModelFamily[];
   fetched_at: number;
   cached: boolean;
-  error: string;
+  source?: string;
+  current_model_id?: string;
+  current_model_name?: string;
+  default_model_id?: string;
+  default_model_name?: string;
+  error?: string | null;
 }
 
 export interface BridgeStatus {
@@ -133,12 +143,50 @@ export interface CardPayload<T = Record<string, unknown>> {
   data: T;
 }
 
+export interface MediaItem {
+  url: string;
+  name: string;
+  mime?: string;
+  kind: 'image' | 'file';
+}
+
+export interface TimelineWorkGroupBlock {
+  type: 'work_group';
+  started_at?: number;
+  finished_at?: number;
+  duration_sec?: number;
+  step_count?: number;
+  cards?: CardPayload[];
+  thought?: string;
+}
+
+export interface TimelineTextBlock {
+  type: 'text';
+  content: string;
+  timestamp?: string | number;
+  is_intermediate?: boolean;
+}
+
+export interface TimelineMediaBlock {
+  type: 'media';
+  items: MediaItem[];
+}
+
+export type TimelineBlock = TimelineWorkGroupBlock | TimelineTextBlock | TimelineMediaBlock;
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   thought: string;
   cards: CardPayload[];
+  timeline?: TimelineBlock[];
+  media?: MediaItem[];
+  started_at?: number;
+  finished_at?: number;
+  work_duration_sec?: number;
+  step_count?: number;
+  tool_count?: number;
   timestamp: number;
   status: 'streaming' | 'done' | 'error' | 'aborted';
 }
@@ -153,6 +201,7 @@ export interface SessionSummary {
   model: string;
   active_model?: string;
   app_status?: string;
+  running?: boolean;
   created_at: number;
   updated_at: number;
   message_count: number;
@@ -274,6 +323,61 @@ export class ApiError extends Error {
   }
 }
 
+const DEVICE_TOKEN_KEY = 'agypocket_device_token_v1';
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg|avif|ico)(?:[?#].*)?$/i;
+
+export function getStoredDeviceToken(): string {
+  try {
+    return localStorage.getItem(DEVICE_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredDeviceToken(token: string | null | undefined): void {
+  try {
+    if (token && token.trim()) {
+      localStorage.setItem(DEVICE_TOKEN_KEY, token.trim());
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearStoredDeviceToken(): void {
+  try {
+    localStorage.removeItem(DEVICE_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function withMediaAuthUrl(url: string): string {
+  if (!url || !url.startsWith('/api/media')) return url;
+  const token = getStoredDeviceToken();
+  if (!token) return url;
+  if (/[?&]token=/.test(url)) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}token=${encodeURIComponent(token)}`;
+}
+
+export function isImageMediaHref(href: string, labelHint = ''): boolean {
+  if (!href) return false;
+  if (href.startsWith('/api/media?')) {
+    try {
+      const qs = href.slice('/api/media?'.length);
+      const params = new URLSearchParams(qs);
+      const rawPath = params.get('path') || '';
+      if (IMAGE_EXT_RE.test(rawPath)) return true;
+    } catch {
+      // ignore parse errors
+    }
+  }
+  if (IMAGE_EXT_RE.test(href)) return true;
+  if (labelHint && IMAGE_EXT_RE.test(labelHint.trim())) return true;
+  return false;
+}
+
 function getCookie(name: string): string {
   const prefix = `${name}=`;
   for (const part of document.cookie.split(';')) {
@@ -290,6 +394,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers || {});
   if (!headers.has('Content-Type') && init.body && typeof init.body === 'string') {
     headers.set('Content-Type', 'application/json');
+  }
+  const deviceToken = getStoredDeviceToken();
+  if (deviceToken && !headers.has('X-Agy-Token')) {
+    headers.set('X-Agy-Token', deviceToken);
   }
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
     const csrf = getCookie('agypocket_csrf');
@@ -320,28 +428,62 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  authStatus: () => request<AuthStatus>('/api/auth/status'),
-  setupAuth: (passphrase: string) =>
-    request<{ ok: boolean }>('/api/auth/setup', {
+  authStatus: async () => {
+    const res = await request<AuthStatus>('/api/auth/status');
+    if (res.authenticated && res.device_token) {
+      setStoredDeviceToken(res.device_token);
+    } else if (!res.authenticated) {
+      clearStoredDeviceToken();
+    }
+    return res;
+  },
+  renewSession: async () => {
+    const res = await request<AuthStatus>('/api/auth/renew', { method: 'POST' });
+    if (res.authenticated && res.device_token) {
+      setStoredDeviceToken(res.device_token);
+    }
+    return res;
+  },
+  setupAuth: async (passphrase: string) => {
+    const res = await request<{ ok: boolean; device_token?: string }>('/api/auth/setup', {
       method: 'POST',
       body: JSON.stringify({ passphrase }),
-    }),
-  login: (passphrase: string, totp_code = '') =>
-    request<{ ok: boolean }>('/api/auth/login', {
+    });
+    if (res.device_token) setStoredDeviceToken(res.device_token);
+    return res;
+  },
+  login: async (passphrase: string, totp_code = '') => {
+    const res = await request<{ ok: boolean; device_token?: string }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ passphrase, totp_code }),
-    }),
-  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  revokeAll: () => request<{ ok: boolean; message: string }>('/api/auth/revoke-all', { method: 'POST' }),
-  createPairToken: () =>
+    });
+    if (res.device_token) setStoredDeviceToken(res.device_token);
+    return res;
+  },
+  logout: async () => {
+    try {
+      return await request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+    } finally {
+      clearStoredDeviceToken();
+    }
+  },
+  revokeAll: async () => {
+    try {
+      return await request<{ ok: boolean; message: string }>('/api/auth/revoke-all', { method: 'POST' });
+    } finally {
+      clearStoredDeviceToken();
+    }
+  },
+  createPairToken: (reset = false) =>
     request<{
       token: string;
       expires_at: number;
+      reusable?: boolean;
       pair_path: string;
       mode?: 'fixed' | 'temp';
       device_name?: string;
       qr_path?: string;
-    }>('/api/auth/pair-token', {
+    }>(`/api/auth/pair-token${reset ? '?reset=true' : ''}`, {
       method: 'POST',
     }),
   totpSetup: () =>
@@ -379,7 +521,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ project_id }),
     }),
-  listModels: (refresh = false) => request<ModelsCatalogResponse>(`/api/models?refresh=${refresh ? 'true' : 'false'}`),
+  listModels: (refresh = false, sessionId = '') => {
+    const params = new URLSearchParams({ refresh: refresh ? 'true' : 'false' });
+    if (sessionId) params.set('session_id', sessionId);
+    return request<ModelsCatalogResponse>(`/api/models?${params.toString()}`);
+  },
   getBridgeStatus: () => request<BridgeStatus>('/api/bridge/status'),
   listPendingApprovals: () => request<{ pending: PendingApproval[] }>('/api/approvals/pending'),
   decideApproval: (approval_id: string, decision: ApprovalDecision, reason = '') =>

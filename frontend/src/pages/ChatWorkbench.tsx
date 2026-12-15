@@ -17,6 +17,7 @@ import {
   FolderGit2,
   FolderOpen,
   HardDriveDownload,
+  Image as ImageIcon,
   MessageSquarePlus,
   PanelLeft,
   Pin,
@@ -29,6 +30,8 @@ import {
 } from 'lucide-react';
 import {
   api,
+  isImageMediaHref,
+  withMediaAuthUrl,
   type ApprovalDecision,
   type ApprovalPolicy,
   type BridgeStatus,
@@ -42,9 +45,16 @@ import {
   type SessionSummary,
 } from '../api/client';
 import { ManagedWebSocket, type WsState } from '../api/ws';
+import { ImageLightbox } from '../components/ImageLightbox';
 import { ModelEffortPicker } from '../components/ModelEffortPicker';
 import { PixelPets } from '../components/PixelPets';
 import { PrismHorizonCanvas } from '../components/PrismHorizonCanvas';
+import {
+  TurnWorkBanner,
+  WorkGroupCard,
+  extractInlineMediaImages,
+  normalizeAssistantTimeline,
+} from '../components/WorkTimeline';
 import { ApprovalCard } from '../plugins/builtins/ApprovalCard';
 import { QuickToolbar } from '../plugins/builtins/QuickToolbar';
 import { frontendPluginRegistry, renderPluginCard } from '../plugins/registry';
@@ -79,6 +89,52 @@ interface ChatWorkbenchProps {
   onSwitchToDesktop: () => void;
   onOpenSettings: () => void;
   onToast: (msg: string) => void;
+  registerBackHandler?: (fn: () => boolean) => void;
+}
+
+function ChatInlineImage({
+  src,
+  alt,
+  isSticker,
+  onOpen,
+}: {
+  src: string;
+  alt: string;
+  isSticker: boolean;
+  onOpen: (src: string, alt: string) => void;
+}) {
+  const [errored, setErrored] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const authed = withMediaAuthUrl(src);
+  const finalSrc = retry > 0 ? `${authed}${authed.includes('?') ? '&' : '?'}_r=${retry}` : authed;
+
+  if (errored) {
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          setErrored(false);
+          setRetry((r) => r + 1);
+        }}
+        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 my-1 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-xs text-slate-300"
+      >
+        <ImageIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+        <span className="truncate max-w-[180px]">{alt || '图片加载失败'}</span>
+        <RefreshCw className="w-3 h-3 opacity-75 shrink-0" />
+      </button>
+    );
+  }
+
+  return (
+    <img
+      src={finalSrc}
+      alt={alt}
+      loading="lazy"
+      onClick={() => onOpen(authed, alt)}
+      onError={() => setErrored(true)}
+      className={isSticker ? 'chat-sticker-img' : 'chat-media-img'}
+    />
+  );
 }
 
 function CodeBlockPre(props: React.HTMLAttributes<HTMLPreElement>) {
@@ -188,6 +244,7 @@ export function ChatWorkbench({
   onSwitchToDesktop,
   onOpenSettings,
   onToast,
+  registerBackHandler,
 }: ChatWorkbenchProps) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
@@ -197,7 +254,6 @@ export function ChatWorkbench({
   const [prompt, setPrompt] = useState('');
   const [attachScreenshot, setAttachScreenshot] = useState(false);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
-  const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const [syncingLocal, setSyncingLocal] = useState(false);
   const [syncSummary, setSyncSummary] = useState('');
   const [cachedIds, setCachedIds] = useState<Set<string>>(new Set());
@@ -210,45 +266,32 @@ export function ChatWorkbench({
   const wsRef = useRef<ManagedWebSocket | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const drawerRef = useRef<HTMLDialogElement>(null);
-  const lightboxRef = useRef<HTMLDialogElement>(null);
   const activeSessionIdRef = useRef<string>('');
+  const activeSessionRef = useRef<SessionDetail | null>(null);
+  const lightboxRefState = useRef<{ src: string; alt: string } | null>(null);
 
   useEffect(() => {
-    const dlg = lightboxRef.current;
-    if (!dlg) return;
-    if (lightbox && !dlg.open) {
-      dlg.showModal();
-    } else if (!lightbox && dlg.open) {
-      dlg.close();
-    }
+    lightboxRefState.current = lightbox;
   }, [lightbox]);
 
   useEffect(() => {
-    const dlg = lightboxRef.current;
-    if (!dlg) return;
-    const onClose = () => setLightbox(null);
-    dlg.addEventListener('close', onClose);
+    if (!registerBackHandler) return;
+    registerBackHandler(() => {
+      if (lightboxRefState.current) {
+        setLightbox(null);
+        return true;
+      }
+      if (drawerRef.current?.open) {
+        drawerRef.current.close();
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler]);
 
-    // Mandatory fallback for browsers without <dialog closedby="any"> support
-    let onFallbackClick: ((event: MouseEvent) => void) | null = null;
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      onFallbackClick = (event: MouseEvent) => {
-        if (event.target !== dlg) return;
-        const rect = dlg.getBoundingClientRect();
-        const inside =
-          rect.top <= event.clientY &&
-          event.clientY <= rect.top + rect.height &&
-          rect.left <= event.clientX &&
-          event.clientX <= rect.left + rect.width;
-        if (!inside) dlg.close();
-      };
-      dlg.addEventListener('click', onFallbackClick);
-    }
-    return () => {
-      dlg.removeEventListener('close', onClose);
-      if (onFallbackClick) dlg.removeEventListener('click', onFallbackClick);
-    };
-  }, []);
+  const openLightbox = (src: string, alt: string) => {
+    setLightbox({ src: withMediaAuthUrl(src), alt: alt || '图片' });
+  };
 
   const markdownComponents = useMemo<Components>(
     () => ({
@@ -256,23 +299,31 @@ export function ChatWorkbench({
       img: ({ src, alt }) => {
         if (!src) return null;
         const label = alt || '图片';
-        const isSticker = label.includes('agy-meme') || src.includes('agy-meme');
-        return (
-          <img
-            src={src}
-            alt={label}
-            loading="lazy"
-            onClick={() => setLightbox({ src, alt: label })}
-            className={isSticker ? 'chat-sticker-img' : 'chat-media-img'}
-          />
-        );
+        const isSticker = label.includes('agy-meme') || src.includes('agy-meme') || src.includes('meme-packs');
+        return <ChatInlineImage src={src} alt={label} isSticker={isSticker} onOpen={openLightbox} />;
       },
       a: ({ href, children }) => {
         if (!href) return <span>{children}</span>;
+        const textHint = typeof children === 'string' ? children : Array.isArray(children) ? children.join('') : '';
+        if (href.startsWith('/api/media?') && isImageMediaHref(href, textHint)) {
+          const authed = withMediaAuthUrl(href);
+          const label = textHint.trim() || '查看图片';
+          return (
+            <button
+              type="button"
+              onClick={() => openLightbox(authed, label)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 my-0.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-sky-200 text-xs no-underline align-middle max-w-full cursor-zoom-in"
+            >
+              <ImageIcon className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+              <span className="truncate max-w-[200px]">{children}</span>
+            </button>
+          );
+        }
         if (href.startsWith('/api/media?')) {
+          const authed = withMediaAuthUrl(href);
           return (
             <a
-              href={href}
+              href={authed}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 px-2 py-0.5 my-0.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-sky-200 text-xs no-underline align-middle max-w-full"
@@ -300,7 +351,8 @@ export function ChatWorkbench({
 
   useEffect(() => {
     activeSessionIdRef.current = activeSession?.id || '';
-  }, [activeSession?.id]);
+    activeSessionRef.current = activeSession;
+  }, [activeSession]);
 
   useEffect(() => {
     onPendingApprovalsChange(pendingApprovals);
@@ -327,13 +379,20 @@ export function ChatWorkbench({
 
   const loadSessionDetail = async (id: string, summaryHint?: SessionSummary) => {
     const cached = await getCachedSession(id);
+    const hintRunning = Boolean(summaryHint?.running || summaryHint?.app_status === 'running');
     if (cached) {
       setActiveSession(cached);
+      const cachedHasStreaming = cached.messages.some((m) => m.role === 'assistant' && m.status === 'streaming');
+      const cachedHasTimeline =
+        cached.source !== 'antigravity_local' ||
+        cached.messages.every((m) => m.role !== 'assistant' || Array.isArray(m.timeline));
       if (
         summaryHint?.source === 'antigravity_local' &&
         summaryHint.sync_fingerprint &&
         cached.sync_fingerprint === summaryHint.sync_fingerprint &&
-        summaryHint.app_status !== 'running'
+        !hintRunning &&
+        !cachedHasStreaming &&
+        cachedHasTimeline
       ) {
         setAgentStatus('idle');
         if (cached.agy_conversation_id) {
@@ -348,13 +407,36 @@ export function ChatWorkbench({
       }
     }
     const res = await api.getSession(id);
+    const isSessionRunning = Boolean(res.running || res.session.app_status === 'running');
     setActiveSession(res.session);
     setTelemetry(res.telemetry || null);
-    setAgentStatus(res.running || res.session.app_status === 'running' ? 'running' : 'idle');
+    setAgentStatus(isSessionRunning ? 'running' : 'idle');
     await putCachedSession(res.session);
     setCachedIds((prev) => new Set(prev).add(res.session.id));
-    if (res.running || res.session.app_status === 'running') {
+    if (isSessionRunning) {
       wsRef.current?.sendJson({ type: 'watch_session', session_id: res.session.id });
+    }
+  };
+
+  const reconcileActiveSession = async () => {
+    const activeId = activeSessionIdRef.current;
+    if (!activeId) return;
+    try {
+      const res = await api.getSession(activeId);
+      if (activeSessionIdRef.current !== activeId) return;
+      const isSessionRunning = Boolean(res.running || res.session.app_status === 'running');
+      setActiveSession(res.session);
+      setTelemetry(res.telemetry || null);
+      setAgentStatus(isSessionRunning ? 'running' : 'idle');
+      putCachedSession(res.session).catch(() => {});
+      setSessions((prev) =>
+        prev.map((item) => (item.id === res.session.id ? toSummary(res.session) : item))
+      );
+      if (isSessionRunning) {
+        wsRef.current?.sendJson({ type: 'watch_session', session_id: res.session.id });
+      }
+    } catch {
+      // ignore transient network errors during background/resume
     }
   };
 
@@ -431,20 +513,72 @@ export function ChatWorkbench({
     };
   }, []);
 
+  // Reconcile active session status whenever phone wakes up or returns to foreground
+  useEffect(() => {
+    let lastWakeSync = 0;
+    const handleWake = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastWakeSync < 2500) return;
+      lastWakeSync = now;
+      wsRef.current?.sendJson({ type: 'hello' });
+      reconcileActiveSession();
+    };
+    document.addEventListener('visibilitychange', handleWake);
+    window.addEventListener('focus', handleWake);
+    window.addEventListener('online', handleWake);
+    return () => {
+      document.removeEventListener('visibilitychange', handleWake);
+      window.removeEventListener('focus', handleWake);
+      window.removeEventListener('online', handleWake);
+    };
+  }, []);
+
   useEffect(() => {
     const ws = new ManagedWebSocket({
       path: '/ws/chat',
       onState: (nextState) => {
         setWsState(nextState);
         if (nextState === 'open') {
+          ws.sendJson({ type: 'hello' });
+          if (activeSessionIdRef.current) {
+            ws.sendJson({ type: 'watch_session', session_id: activeSessionIdRef.current });
+          }
           api
             .listPendingApprovals()
             .then((r) => setPendingApprovals(r.pending || []))
             .catch(() => {});
+          reconcileActiveSession();
         }
       },
       onJson: (ev) => {
         const type = String(ev.type || '');
+
+        if (type === 'session_snapshot') {
+          const snapList = (ev.sessions as SessionSummary[]) || [];
+          if (snapList.length > 0) {
+            setSessions(snapList);
+            const curId = activeSessionIdRef.current;
+            const curSnap = curId ? snapList.find((s) => s.id === curId) : undefined;
+            if (curSnap) {
+              const snapRunning = Boolean(curSnap.running || curSnap.app_status === 'running');
+              setAgentStatus(snapRunning ? 'running' : 'idle');
+              const localCur = activeSessionRef.current;
+              const localStreaming = Boolean(
+                localCur?.messages.some((m) => m.role === 'assistant' && m.status === 'streaming')
+              );
+              const fpChanged =
+                Boolean(curSnap.sync_fingerprint) &&
+                localCur?.sync_fingerprint !== curSnap.sync_fingerprint;
+              const countChanged =
+                localCur != null && curSnap.message_count !== localCur.messages.length;
+              if ((!snapRunning && localStreaming) || fpChanged || countChanged) {
+                reconcileActiveSession();
+              }
+            }
+          }
+          return;
+        }
 
         if (type === 'pending_approvals') {
           const arr = (ev.approvals as PendingApproval[]) || [];
@@ -478,6 +612,8 @@ export function ChatWorkbench({
         if (type === 'session_synced') {
           const synced = ev.session as SessionDetail | undefined;
           const appStatus = String(ev.app_status || synced?.app_status || 'idle');
+          const isSyncedRunning =
+            typeof ev.running === 'boolean' ? ev.running : appStatus === 'running';
           const tel = (ev.telemetry as ConversationTelemetry | null | undefined) || null;
           if (!synced) return;
 
@@ -498,7 +634,7 @@ export function ChatWorkbench({
           if (synced.id === activeSessionIdRef.current) {
             setActiveSession(synced);
             if (tel) setTelemetry(tel);
-            setAgentStatus(appStatus === 'running' ? 'running' : 'idle');
+            setAgentStatus(isSyncedRunning ? 'running' : 'idle');
           }
           return;
         }
@@ -955,7 +1091,7 @@ export function ChatWorkbench({
           </div>
         )}
 
-        {activeSession?.messages.map((msg) => {
+        {activeSession?.messages.map((msg, msgIdx) => {
           if (msg.role === 'user') {
             return (
               <div key={msg.id} className="flex justify-end">
@@ -968,45 +1104,96 @@ export function ChatWorkbench({
             );
           }
 
-          const thoughtOpen = !!expandedThoughts[msg.id];
+          const isLastMsg = msgIdx === (activeSession.messages.length - 1);
+          const isMsgStreaming = msg.status === 'streaming' && isBusy && isLastMsg;
+          const entries = normalizeAssistantTimeline(msg);
+          const workDurationSec = Number(msg.work_duration_sec || 0);
+          const stepCount = Number(msg.step_count || 0);
+          const toolCount = Number(msg.tool_count || 0);
+          const hasMultiplePhases =
+            entries.filter((e) => e.kind === 'work_group').length > 1 ||
+            entries.filter((e) => e.kind === 'text').length > 1;
+
           return (
-            <div key={msg.id} className="max-w-3xl mx-auto w-full space-y-1.5">
-              {msg.thought && (
-                <div className="glass-panel rounded-xl px-2.5 py-1.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setExpandedThoughts((p) => ({ ...p, [msg.id]: !p[msg.id] }))}
-                    className="w-full flex items-center gap-1.5 opacity-80 hover:opacity-100 text-left"
-                  >
-                    {thoughtOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                    <span>思考与执行细节</span>
-                  </button>
-                  {thoughtOpen && (
-                    <pre className="mt-1.5 pt-1.5 border-t border-white/10 font-mono text-[11px] opacity-75 whitespace-pre-wrap break-words max-h-56 overflow-y-auto obsidian-scroll">
-                      {msg.thought}
-                    </pre>
-                  )}
-                </div>
+            <div key={msg.id} className="max-w-3xl mx-auto w-full space-y-2">
+              {(hasMultiplePhases || workDurationSec >= 1 || isMsgStreaming) && (
+                <TurnWorkBanner
+                  durationSec={workDurationSec}
+                  stepCount={stepCount}
+                  toolCount={toolCount}
+                  isStreaming={isMsgStreaming}
+                />
               )}
 
-              {msg.cards?.map((card) => renderPluginCard(card, handlePluginAction))}
+              {entries.map((entry, eIdx) => {
+                if (entry.kind === 'work_group') {
+                  const isTailLive = isMsgStreaming && eIdx === entries.length - 1;
+                  return (
+                    <WorkGroupCard
+                      key={entry.key}
+                      group={entry}
+                      isLiveRunning={isTailLive}
+                      onOpenImage={openLightbox}
+                    />
+                  );
+                }
 
-              {(msg.content || msg.status === 'streaming') && (
-                <div className="glass-panel chat-bubble-ai rounded-2xl rounded-tl-sm agy-prose">
-                  {msg.content ? (
+                if (entry.kind === 'card') {
+                  return <div key={entry.key}>{renderPluginCard(entry.card, handlePluginAction)}</div>;
+                }
+
+                const linkedImages = extractInlineMediaImages(entry.content);
+                return (
+                  <div
+                    key={entry.key}
+                    className={`glass-panel rounded-2xl rounded-tl-sm agy-prose ${
+                      entry.isIntermediate ? 'chat-bubble-intermediate opacity-90' : 'chat-bubble-ai'
+                    }`}
+                  >
                     <ReactMarkdown
                       remarkPlugins={[remarkGfm]}
                       rehypePlugins={[rehypeHighlight]}
                       components={markdownComponents}
                     >
-                      {msg.content}
+                      {entry.content}
                     </ReactMarkdown>
-                  ) : (
-                    <div className="flex items-center gap-2 text-xs opacity-70">
-                      <span className="inline-block w-2 h-2 rounded-full bg-sky-400 prism-pulse" />
-                      <span>桌面版 Antigravity 正在处理并回传步骤...</span>
-                    </div>
-                  )}
+
+                    {linkedImages.length > 0 && (
+                      <div className="media-thumb-grid">
+                        {linkedImages.map((img) => {
+                          const authedUrl = withMediaAuthUrl(img.url);
+                          return (
+                            <button
+                              key={img.url}
+                              type="button"
+                              onClick={() => openLightbox(authedUrl, img.name)}
+                              className="media-thumb-card text-left"
+                            >
+                              <img
+                                src={authedUrl}
+                                alt={img.name}
+                                loading="lazy"
+                                className="w-full max-h-48 object-cover bg-black/40"
+                              />
+                              <div className="px-2.5 py-1.5 text-[11px] text-slate-200/90 flex items-center gap-1.5 border-t border-white/10">
+                                <ImageIcon className="w-3 h-3 text-sky-400 shrink-0" />
+                                <span className="truncate">{img.name}</span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {entries.length === 0 && isMsgStreaming && (
+                <div className="glass-panel chat-bubble-ai rounded-2xl rounded-tl-sm agy-prose">
+                  <div className="flex items-center gap-2 text-xs opacity-70">
+                    <span className="inline-block w-2 h-2 rounded-full bg-sky-400 prism-pulse" />
+                    <span>桌面版 Antigravity 正在处理并回传步骤...</span>
+                  </div>
                 </div>
               )}
             </div>
@@ -1463,51 +1650,8 @@ export function ChatWorkbench({
         </div>
       </dialog>
 
-      {/* Native Top-Layer Lightbox Dialog for Images & Stickers */}
-      <dialog
-        ref={lightboxRef}
-        aria-label={lightbox?.alt || '图片预览'}
-        {...({ closedby: 'any' } as Record<string, string>)}
-        className="m-auto max-w-[96dvw] max-h-[92dvh] rounded-2xl overflow-visible"
-      >
-        {lightbox && (
-          <div className="relative glass-elevated prism-border rounded-2xl p-2 flex flex-col items-center gap-2 max-w-[96dvw] max-h-[92dvh]">
-            <div className="w-full flex items-center justify-between gap-2 px-1">
-              <span className="text-xs opacity-80 truncate">{lightbox.alt}</span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <a
-                  href={
-                    lightbox.src.startsWith('/api/media?') && !lightbox.src.includes('download=1')
-                      ? `${lightbox.src}&download=1`
-                      : lightbox.src
-                  }
-                  download
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-sky-500/20 border border-sky-400/40 text-sky-100 text-xs"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>原图</span>
-                </a>
-                <button
-                  type="button"
-                  onClick={() => lightboxRef.current?.close()}
-                  className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center"
-                  aria-label="关闭大图预览"
-                  autoFocus
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-            <img
-              src={lightbox.src}
-              alt={lightbox.alt}
-              className="max-w-[92dvw] max-h-[78dvh] object-contain rounded-xl bg-black/40"
-            />
-          </div>
-        )}
-      </dialog>
+      {/* Fullscreen Zoomable Lightbox for Images & Stickers */}
+      <ImageLightbox image={lightbox} onClose={() => setLightbox(null)} />
     </div>
   );
 }

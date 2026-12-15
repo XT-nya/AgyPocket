@@ -12,11 +12,12 @@ from app.agy.bridge_client import bridge_client
 from app.agy.desktop_composer import try_send_via_desktop_ui
 from app.agy.local_sync import (
     get_single_conversation_snapshot,
-    parse_transcript_messages,
+    mark_stopped,
     scan_local_antigravity_index,
 )
+from app.agy.media import rewrite_markdown_media
 from app.agy.models_catalog import model_catalog_service
-from app.agy.sessions import ChatMessage, ChatSession, session_store
+from app.agy.sessions import SILENCE_SECONDS, ChatMessage, ChatSession, session_store
 from app.agy.telemetry import read_conversation_telemetry
 from app.config import PROJECT_ROOT, load_settings
 
@@ -30,15 +31,15 @@ class DesktopLiveCoordinator:
         self._live_models: dict[str, str] = {}
         self._pending_prompts: dict[str, tuple[str, ChatMessage, ChatMessage, float]] = {}
         self._active_sessions: set[str] = set()
+        self._completed_sessions: set[str] = set()
+        self._done_broadcast: set[str] = set()
 
     def is_running(self, session_id: str) -> bool:
-        if session_id in self._active_sessions:
-            return True
         sess = session_store.get_session(session_id)
         return bool(sess and sess.app_status == "running")
 
     def any_running(self) -> bool:
-        return bool(self._active_sessions) or any(
+        return any(
             s.get("app_status") == "running" for s in session_store.list_sessions()
         )
 
@@ -71,14 +72,18 @@ class DesktopLiveCoordinator:
         self._watchers.clear()
         self._wake_events.clear()
         self._active_sessions.clear()
+        self._completed_sessions.clear()
+        self._done_broadcast.clear()
 
     async def stop_watching_session(self, session_id: str) -> bool:
         self._active_sessions.discard(session_id)
         self._pending_prompts.pop(session_id, None)
         sess = session_store.get_session(session_id)
         if sess:
-            session_store.update_session(session_id, app_status="idle")
-            if sess.agy_conversation_id:
+            if not sess.agy_conversation_id:
+                session_store.update_session(session_id, app_status="idle")
+            else:
+                await self._sync_once(session_id, sess.agy_conversation_id, force_idle=True)
                 task = self._watchers.pop(sess.agy_conversation_id, None)
                 if task and not task.done():
                     task.cancel()
@@ -152,7 +157,8 @@ class DesktopLiveCoordinator:
                 f"{effective_prompt}\n\n[附带远程电脑当前屏幕截图路径: {attach_screenshot_path}]"
             )
 
-        user_msg = ChatMessage(role="user", content=prompt.strip(), status="done")
+        display_user_content = rewrite_markdown_media(prompt.strip()) or prompt.strip()
+        user_msg = ChatMessage(role="user", content=display_user_content, status="done")
         session_store.append_message(session_id, user_msg)
 
         assistant_msg = ChatMessage(role="assistant", content="", thought="", cards=[], status="streaming")
@@ -453,20 +459,43 @@ class DesktopLiveCoordinator:
         if not sess:
             return "idle"
 
+        was_running = session_id in self._active_sessions or sess.app_status == "running" or any(
+            m.status in {"running", "streaming"} for m in sess.messages
+        )
+        pending = self._pending_prompts.get(session_id)
+        if pending and (force_idle or time.time() - pending[3] > SILENCE_SECONDS):
+            self._pending_prompts.pop(session_id, None)
+            pending = None
+            if not idx_item:
+                force_idle = True
+        if force_idle and idx_item:
+            mark_stopped(idx_item)
+        if force_idle:
+            self._completed_sessions.add(session_id)
+        if session_id in self._completed_sessions:
+            force_idle = True
         app_status = "idle" if force_idle else (idx_item.app_status if idx_item else sess.app_status)
         final_model = live_model or tel_model or (idx_item.active_model if idx_item else "") or sess.active_model or sess.model
 
+        if not idx_item and not pending:
+            if time.time() - sess.last_synced_at > SILENCE_SECONDS and sess.last_synced_at:
+                app_status = "idle"
         messages_to_store = sess.messages
         if parsed_msgs is not None:
-            pending = self._pending_prompts.get(session_id)
             if pending:
                 pending_text, u_msg, a_msg, _pending_ts = pending
-                pending_norm = " ".join(pending_text.split())
-                has_user_in_transcript = bool(pending_norm) and any(
+                pending_norms = [
+                    norm
+                    for norm in (" ".join(pending_text.split()), " ".join((u_msg.content or "").split()))
+                    if norm
+                ]
+                has_user_in_transcript = bool(pending_norms) and any(
                     m.role == "user"
-                    and (
-                        pending_norm[:40] in " ".join(m.content.split())
-                        or " ".join(m.content.split()) in pending_norm
+                    and m.timestamp >= _pending_ts - 3
+                    and any(
+                        pnorm[:40] in " ".join(m.content.split())
+                        or " ".join(m.content.split()) in pnorm
+                        for pnorm in pending_norms
                     )
                     for m in parsed_msgs[-6:]
                 )
@@ -489,6 +518,13 @@ class DesktopLiveCoordinator:
                         ChatMessage(role="assistant", content="", thought="", cards=[], status="streaming"),
                     ]
 
+        if session_id in self._pending_prompts and not force_idle:
+            app_status = "running"
+        if app_status == "running":
+            self._active_sessions.add(session_id)
+        else:
+            self._active_sessions.discard(session_id)
+
         updated = session_store.update_session(
             session_id,
             title=(idx_item.title if idx_item and idx_item.title else sess.title),
@@ -498,7 +534,7 @@ class DesktopLiveCoordinator:
             app_status=app_status,
             sync_fingerprint=(idx_item.fingerprint if idx_item else sess.sync_fingerprint),
             step_count=(idx_item.step_count if idx_item else sess.step_count),
-            last_synced_at=time.time(),
+            last_synced_at=time.time() if idx_item else (sess.last_synced_at or sess.updated_at),
             messages=messages_to_store,
         )
 
@@ -513,13 +549,16 @@ class DesktopLiveCoordinator:
                     "telemetry": telemetry,
                 }
             )
-            if app_status == "idle":
-                self._active_sessions.discard(session_id)
+            if app_status != "running" and (was_running or force_idle) and session_id not in getattr(self, "_done_broadcast", set()):
+                self._done_broadcast = getattr(self, "_done_broadcast", set())
+                self._done_broadcast.add(session_id)
                 await approval_manager.broadcast(
                     {
                         "type": "run_done",
                         "session_id": updated.id,
-                        "status": "done",
+                        "status": "error" if app_status == "error" else "done",
+                        "app_status": app_status,
+                        "message_id": updated.messages[-1].id if updated.messages else "",
                         "agy_conversation_id": conversation_id,
                         "timestamp": time.time(),
                     }
@@ -529,11 +568,10 @@ class DesktopLiveCoordinator:
     async def _watch_loop(self, session_id: str, conversation_id: str) -> None:
         wake = self._wake_events.get(conversation_id)
         quiet_ticks = 0
-        started_at = time.time()
         try:
-            while (time.time() - started_at) < 900.0:
+            while True:
                 app_status = await self._sync_once(session_id, conversation_id)
-                if app_status == "idle" and session_id not in self._pending_prompts:
+                if app_status != "running" and session_id not in self._pending_prompts:
                     quiet_ticks += 1
                     if quiet_ticks >= 3:
                         break

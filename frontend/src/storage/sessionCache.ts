@@ -1,8 +1,8 @@
 import type { SessionDetail } from '../api/client';
 
-const DB_NAME = 'agypocket-cache-v1';
+const DB_NAME = 'agypocket-cache-v2';
 const STORE_NAME = 'sessions';
-const FALLBACK_KEY = 'agypocket-sessions-fallback-v1';
+const FALLBACK_KEY = 'agypocket-sessions-fallback-v2';
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {

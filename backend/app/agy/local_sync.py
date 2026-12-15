@@ -8,23 +8,21 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 from app.agy.media import (
-    build_media_url,
     get_allowed_media_roots,
-    is_image_path,
     load_sticker_map,
-    resolve_allowed_media_path,
+    resolve_media_items,
     rewrite_markdown_media,
 )
-from app.agy.sessions import ChatMessage, session_store
+from app.agy.sessions import SILENCE_SECONDS, ChatMessage, session_store, sync_message_status
 from app.agy.telemetry import read_conversation_telemetry
 
-SYNC_SCHEMA_VERSION = "v4"
+SYNC_SCHEMA_VERSION = "v6"
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 SYSTEM_MESSAGE_RE = re.compile(
     r"<SYSTEM_MESSAGE>\s*(\[Message\](?:(?!</SYSTEM_MESSAGE>).)*?)\s*</SYSTEM_MESSAGE>",
@@ -98,6 +96,71 @@ class LocalConversationIndex:
     app_status: str = "idle"
     active_model: str = ""
     root_name: str = ""
+
+
+_stopped_fingerprints: dict[str, str] = {}
+
+
+def mark_stopped(item: LocalConversationIndex) -> None:
+    """A fully idle Stop supersedes stale database flags until the transcript changes."""
+    base = item.fingerprint.rsplit(":", 1)[0]
+    _stopped_fingerprints[item.conversation_id] = base
+    item.fingerprint = f"{base}:idle"
+    item.app_status = "idle"
+
+
+def _effective_status(path: Path | None, fallback: str, updated: float) -> str:
+    """Ignore historical RUNNING tool rows. Only the latest complete step is authoritative."""
+    last = {}
+    if path:
+        try:
+            with path.open("rb") as stream:
+                end = path.stat().st_size
+                offset = max(0, end - 65536)
+                stream.seek(offset)
+                tail = stream.read()
+                while offset and b"\n" not in tail.rstrip():
+                    previous = offset
+                    offset = max(0, offset - len(tail) - 65536)
+                    stream.seek(offset)
+                    tail = stream.read(previous - offset) + tail
+                for line in reversed(tail.split(b"\n")):
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if isinstance(row, dict) and row.get("type") != "SYSTEM_MESSAGE":
+                        last = row
+                        break
+            updated = _parse_iso_ts(last.get("created_at")) or path.stat().st_mtime
+        except OSError:
+            pass
+    state = str(last.get("status") or "").upper()
+    if state in {"FAILED", "ERROR"}:
+        return "error"
+    if last.get("type") == "PLANNER_RESPONSE" and not last.get("tool_calls") and state in {
+        "", "DONE", "COMPLETED", "FINISHED", "SUCCESS", "CANCELLED"
+    }:
+        return "idle"
+    if time.time() - updated > SILENCE_SECONDS:
+        return "error" if fallback == "error" else "idle"
+    if state in {"RUNNING", "STREAMING", "PENDING", "IN_PROGRESS"} or last.get("tool_calls"):
+        return "running"
+    if last.get("type") in {"USER_INPUT", "GENERIC", "TOOL_RESULT"} and fallback != "error":
+        return "running"
+    return fallback
+
+
+def _refresh_index(item: LocalConversationIndex) -> None:
+    item.app_status = _effective_status(item.transcript_path, item.app_status, item.updated_at)
+    stopped = _stopped_fingerprints.get(item.conversation_id)
+    if stopped == item.fingerprint:
+        item.app_status = "idle"
+    elif stopped:
+        _stopped_fingerprints.pop(item.conversation_id, None)
+    item.fingerprint += f":{item.app_status}"
 
 
 def _normalize_project_id(raw: Any) -> str:
@@ -301,6 +364,8 @@ def _scan_local_antigravity_index_with_excluded(
                 )
 
     items = list(merged.values())
+    for item in items:
+        _refresh_index(item)
     items.sort(key=lambda x: x.updated_at, reverse=True)
     return items, excluded_ids
 
@@ -311,40 +376,25 @@ def scan_local_antigravity_index(roots: list[Path] | None = None) -> list[LocalC
     return items
 
 
-def _render_user_media_items(
-    media_items: Any,
-    allowed_roots: list[Path],
-) -> tuple[list[str], int]:
-    """Convert USER_INPUT.media entries into Markdown image embeds or file download links."""
-    if not isinstance(media_items, list) or not media_items:
-        return [], 0
-
-    rendered: list[str] = []
-    unresolved = 0
-    for item in media_items:
-        if not isinstance(item, dict):
-            unresolved += 1
-            continue
-        raw_ref = str(item.get("uri") or item.get("path") or item.get("file_path") or "").strip()
-        mime_type = str(item.get("mime_type") or item.get("mimeType") or "").strip()
-        if not raw_ref:
-            unresolved += 1
-            continue
+def _clean_args(value: Any, depth: int = 0) -> Any:
+    if depth >= 8:
+        return value
+    if isinstance(value, dict):
+        return {k: _clean_args(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean_args(v, depth + 1) for v in value]
+    if isinstance(value, str) and value.strip().startswith(('"', '{', '[')):
         try:
-            resolved = resolve_allowed_media_path(raw_ref, allowed_roots=allowed_roots)
-        except Exception:
-            unresolved += 1
-            continue
-        if is_image_path(resolved, mime_type=mime_type):
-            rendered.append(f"![附件图片]({build_media_url(resolved, download=False)})")
-        else:
-            rendered.append(f"[{resolved.name}]({build_media_url(resolved, download=True)})")
-    return rendered, unresolved
+            return _clean_args(json.loads(value), depth + 1)
+        except ValueError:
+            pass
+    return value
 
 
 def _clean_user_text(
     raw: str,
     media_items: Any = None,
+    attachments: list | None = None,
     allowed_roots: list[Path] | None = None,
     sticker_map: dict[str, Path] | None = None,
 ) -> str:
@@ -359,7 +409,11 @@ def _clean_user_text(
     if extracted:
         extracted = rewrite_markdown_media(extracted, allowed_roots=roots, sticker_map=sticker_map)
 
-    media_md, unresolved = _render_user_media_items(media_items, roots)
+    items = attachments if attachments is not None else resolve_media_items(media_items, roots)
+    media_md = [
+        f"![附件图片]({m['url']})" if m["kind"] == "image" else f"[{m['name']}]({m['url']})"
+        for m in items
+    ]
     parts: list[str] = []
     if extracted:
         parts.append(extracted)
@@ -368,7 +422,7 @@ def _clean_user_text(
 
     if media_md:
         parts.extend(media_md)
-    elif unresolved > 0:
+    elif media_items:
         parts.append("[发送了图片/附件]" if not parts else "[附带了图片/附件]")
 
     return "\n\n".join(parts).strip()
@@ -446,20 +500,32 @@ def parse_transcript_messages(transcript_path: Path | None, full_path: Path | No
     pending_ts: float = 0.0
     extra_tool_count = 0
 
+    timeline: list[dict[str, Any]] = []
+    started = finished = 0.0
+    steps = 0
+
+    last_text = None
+
+    def finish_group(end: float) -> None:
+        if timeline and timeline[-1]["type"] == "work_group":
+            group = timeline[-1]
+            group["finished_at"] = end
+            group["duration_sec"] = round(max(0, end - group["started_at"]), 6)
+
     def flush_assistant() -> None:
+        nonlocal timeline, steps, started, finished, last_text
+        last_text = None
         nonlocal pending_thoughts, pending_contents, pending_cards, pending_ts, extra_tool_count
-        if not pending_thoughts and not pending_contents and not pending_cards:
+        if not timeline:
+            steps = started = finished = 0
             return
         thought_text = "\n\n".join(pending_thoughts).strip()
         if len(thought_text) > 12000:
             thought_text = thought_text[:12000] + "\n...（思考日志已折叠截断）"
         content_text = "\n\n".join(pending_contents).strip()
         if content_text:
-            content_text = rewrite_markdown_media(
-                content_text,
-                allowed_roots=allowed_roots,
-                sticker_map=sticker_map,
-            )
+            content_text = rewrite_markdown_media(content_text, allowed_roots=allowed_roots, sticker_map=sticker_map)
+        finish_group(finished)
         cards = list(pending_cards)
         if extra_tool_count > 0:
             cards.append(
@@ -481,10 +547,17 @@ def parse_transcript_messages(transcript_path: Path | None, full_path: Path | No
                 content=content_text,
                 thought=thought_text,
                 cards=cards,
+                timeline=timeline,
+                media=[item for b in timeline if b["type"] == "media" for item in b["items"]],
+                started_at=started, finished_at=finished,
+                work_duration_sec=round(max(0, finished - started), 6),
+                step_count=steps, tool_count=len(pending_cards) + extra_tool_count,
                 timestamp=pending_ts or time.time(),
                 status="done",
             )
         )
+        timeline = []
+        steps = started = finished = 0
         pending_thoughts = []
         pending_contents = []
         pending_cards = []
@@ -514,12 +587,15 @@ def parse_transcript_messages(transcript_path: Path | None, full_path: Path | No
                     if full_obj.get("content") is not None:
                         obj["content"] = full_obj["content"]
 
-            ts = _parse_iso_ts(obj.get("created_at")) or time.time()
+            ts = _parse_iso_ts(obj.get("created_at")) or finished or transcript_path.stat().st_mtime
+            items = resolve_media_items(obj.get("media"), allowed_roots)
 
             if stype == "USER_INPUT":
                 flush_assistant()
+                started = finished = ts
                 clean = _clean_user_text(
                     str(obj.get("content") or ""),
+                    attachments=items,
                     media_items=obj.get("media"),
                     allowed_roots=allowed_roots,
                     sticker_map=sticker_map,
@@ -529,7 +605,7 @@ def parse_transcript_messages(transcript_path: Path | None, full_path: Path | No
                         ChatMessage(
                             id=f"agy-u-{step_idx if step_idx is not None else len(messages)}",
                             role="user",
-                            content=clean,
+                            content=clean, media=items,
                             timestamp=ts,
                             status="done",
                         )
@@ -542,6 +618,7 @@ def parse_transcript_messages(transcript_path: Path | None, full_path: Path | No
                 )
                 if extracted:
                     flush_assistant()
+                    started = finished = ts
                     messages.append(
                         ChatMessage(
                             id=f"agy-su-{step_idx if step_idx is not None else len(messages)}",
@@ -551,35 +628,54 @@ def parse_transcript_messages(transcript_path: Path | None, full_path: Path | No
                             status="done",
                         )
                     )
-            elif stype == "PLANNER_RESPONSE":
-                if not pending_ts:
-                    pending_ts = ts
+            elif stype == "PLANNER_RESPONSE" or pending_ts or items:
+                planner = stype == "PLANNER_RESPONSE"
+                pending_ts = pending_ts or ts
+                started = started or ts
+                previous = finished or started
+                finished = max(finished, ts)
+                steps += 1
                 th = str(obj.get("thinking") or "").strip()
-                if th:
-                    pending_thoughts.append(th)
-                for tc_idx, tc in enumerate(obj.get("tool_calls") or []):
-                    if not isinstance(tc, dict):
-                        continue
-                    if len(pending_cards) < 20:
-                        pending_cards.append(
-                            {
-                                "cardType": "core.tool-call",
-                                "id": f"tc-{step_idx}-{tc_idx}",
-                                "data": {
-                                    "name": str(tc.get("name") or "tool"),
-                                    "args": tc.get("arguments") or tc.get("args") or tc.get("input") or {},
-                                    "status": "done",
-                                    "output": "",
-                                },
-                            }
-                        )
-                    else:
-                        extra_tool_count += 1
-                ct = str(obj.get("content") or "").strip()
+                calls = [tc for tc in obj.get("tool_calls") or [] if isinstance(tc, dict)]
+                ct = str(obj.get("content") or "").strip() if planner else ""
+                if last_text is not None:
+                    last_text["is_intermediate"] = True
+                if th or calls or not planner:
+                    if not timeline or timeline[-1]["type"] != "work_group":
+                        timeline.append(dict(type="work_group", started_at=started if not timeline else previous,
+                                             step_count=0, cards=[], thought=""))
+                    group = timeline[-1]
+                    group["step_count"] += 1
+                    if th:
+                        pending_thoughts.append(th)
+                        group["thought"] = (group["thought"] + "\n\n" + th).strip()[:12000]
+                    for tc_idx, tc in enumerate(calls):
+                        args = _clean_args(tc.get("arguments") or tc.get("args") or tc.get("input") or {})
+                        summary = ", ".join(f"{k}={v}" for k, v in args.items()) if isinstance(args, dict) else str(args)
+                        card = {
+                            "cardType": "core.tool-call",
+                            "id": f"tc-{step_idx}-{tc_idx}",
+                            "data": dict(name=str(tc.get("name") or "tool"), args=args,
+                                         summary=summary[:240], status="done", output=""),
+                        }
+                        group["cards"].append(card)
+                        if len(pending_cards) < 20:
+                            pending_cards.append(card)
+                        else:
+                            extra_tool_count += 1
+                finish_group(finished)
                 if ct:
-                    pending_contents.append(ct)
+                    rendered = rewrite_markdown_media(ct, allowed_roots=allowed_roots, sticker_map=sticker_map)
+                    pending_contents.append(rendered)
+                    timeline.append(dict(type="text", content=rendered,
+                                         timestamp=datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                                         is_intermediate=bool(calls) or obj.get("status") in ("RUNNING", "STREAMING")))
+                    last_text = timeline[-1]
+                if items:
+                    timeline.append(dict(type="media", items=items))
 
     flush_assistant()
+    sync_message_status(messages, _effective_status(transcript_path, "idle", 0))
     return messages
 
 
@@ -600,6 +696,8 @@ def align_local_sessions(
         cid = item.conversation_id
         client_fp = fp_map.get(cid, "")
         srv = session_store.find_by_agy_conversation_id(cid)
+        if srv and srv.app_status != item.app_status:
+            session_store.update_session(srv.id, app_status=item.app_status)
         server_cached = bool(srv and srv.sync_fingerprint == item.fingerprint)
 
         if not client_fp:
@@ -651,10 +749,11 @@ def pull_local_sessions(
         if requested is not None:
             if cid not in requested:
                 continue
-        elif fp_map.get(cid) == item.fingerprint:
-            continue
-
         srv = session_store.find_by_agy_conversation_id(cid)
+        if requested is None and fp_map.get(cid) == item.fingerprint:
+            if srv and srv.app_status != item.app_status:
+                session_store.update_session(srv.id, app_status=item.app_status)
+            continue
         if srv and srv.sync_fingerprint == item.fingerprint:
             cache_hit_count += 1
             if item.app_status != srv.app_status or (item.active_model and item.active_model != srv.active_model):
@@ -789,5 +888,7 @@ def get_single_conversation_snapshot(
 
     if best is None:
         return None, None
+    _refresh_index(best)
     msgs = parse_transcript_messages(best.transcript_path, best.full_path)
+    sync_message_status(msgs, best.app_status)
     return best, msgs

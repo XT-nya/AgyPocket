@@ -2,6 +2,8 @@ package com.agypocket.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -25,6 +27,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.KeyEvent;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.SslErrorHandler;
@@ -106,7 +109,11 @@ public class MainActivity extends Activity {
     private boolean remoteFullscreen = false;
     private boolean chatImmersive = false;
     private long lastBackPressAt = 0L;
+    private long lastBackEventAt = 0L;
     private long lastThreeFingerAt = 0L;
+    private int backGeneration;
+    private boolean scannerOpen = false;
+    private OnBackInvokedCallback onBackInvokedCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -128,9 +135,17 @@ public class MainActivity extends Activity {
 
         setupWebView();
         applySystemBars();
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedCallback = this::handleBackPressed;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, onBackInvokedCallback);
+        }
 
-        if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState);
+        String saved = getServerUrl();
+        if (!saved.isEmpty()) saveActiveDevice(saved, getConnectionMode(), getDeviceName());
+        // Never restore WebView history containing a one-time pairing URL.
+        if (savedInstanceState != null && saved.isEmpty()) {
+            showOfflineFallbackPage("尚未配置电脑端连接地址");
         } else {
             startSmartConnectFlow();
         }
@@ -207,6 +222,7 @@ public class MainActivity extends Activity {
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setDatabaseEnabled(true);
+        ws.setCacheMode(WebSettings.LOAD_DEFAULT);
         ws.setLoadWithOverviewMode(true);
         ws.setUseWideViewPort(true);
         ws.setSupportZoom(true);
@@ -243,6 +259,7 @@ public class MainActivity extends Activity {
                 Uri uri = request.getUrl();
                 if (uri == null) return false;
                 String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
+                if (scheme.equals("blob") || scheme.equals("data")) return false;
                 if (!scheme.equals("http") && !scheme.equals("https")) {
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, uri));
@@ -271,6 +288,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                persistWorkspaceUrlIfReady(url);
                 CookieManager.getInstance().flush();
             }
         });
@@ -380,6 +398,7 @@ public class MainActivity extends Activity {
                 String srvName = json.optString("device_name", "");
                 String srvMode = json.optString("connection_mode", "");
                 mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     if (!srvName.isEmpty() || !srvMode.isEmpty()) {
                         String finalName = srvName.isEmpty() ? getDeviceName() : srvName;
                         String finalMode = (MODE_TEMP.equals(srvMode) || MODE_FIXED.equals(srvMode))
@@ -392,6 +411,7 @@ public class MainActivity extends Activity {
             } catch (Exception ex) {
                 String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
                 mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     if (MODE_TEMP.equals(modeAtStart)) {
                         showOfflineFallbackPage("临时隧道地址已失效（" + msg + "），正在打开扫码...");
                         openQrScannerInternal("临时隧道地址已失效，请扫描电脑最新二维码");
@@ -406,6 +426,7 @@ public class MainActivity extends Activity {
     }
 
     private void openQrScannerInternal(String hint) {
+        scannerOpen = true;
         Intent intent = new Intent(this, QrScanActivity.class);
         if (hint != null && !hint.isEmpty()) {
             intent.putExtra(QrScanActivity.EXTRA_HINT, hint);
@@ -565,6 +586,10 @@ public class MainActivity extends Activity {
             String userAgent,
             String contentDisposition,
             String mimetype) {
+        if (urlStr == null || !(urlStr.startsWith("http://") || urlStr.startsWith("https://"))) {
+            Toast.makeText(this, "该下载方式暂不支持，请使用原图链接", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Toast.makeText(this, "开始下载...", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             HttpURLConnection conn = null;
@@ -736,6 +761,21 @@ public class MainActivity extends Activity {
         return saved != null ? saved.trim() : "";
     }
 
+    private static String siteRoot(String url) {
+        Uri uri = Uri.parse(url.trim());
+        if (uri.getHost() == null || uri.getUserInfo() != null
+                || !("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))) return "";
+        return uri.getScheme() + "://" + uri.getEncodedAuthority() + "/";
+    }
+
+    private void persistWorkspaceUrlIfReady(String pageUrl) {
+        if (pageUrl == null || !"/".equals(Uri.parse(pageUrl).getPath())) return;
+        String root = siteRoot(pageUrl);
+        if (!root.isEmpty() && root.equalsIgnoreCase(siteRoot(getServerUrl()))) {
+            prefs.edit().putString(KEY_SERVER_URL, root).apply();
+        }
+    }
+
     private String getConnectionMode() {
         String m = prefs.getString(KEY_CONN_MODE, MODE_FIXED);
         return MODE_TEMP.equals(m) ? MODE_TEMP : MODE_FIXED;
@@ -747,7 +787,8 @@ public class MainActivity extends Activity {
     }
 
     private void saveActiveDevice(String url, String mode, String name) {
-        String cleanUrl = url.trim().replaceAll("/+$", "");
+        String cleanUrl = siteRoot(url);
+        if (cleanUrl.isEmpty()) return;
         String cleanMode = MODE_TEMP.equals(mode) ? MODE_TEMP : MODE_FIXED;
         String cleanName = (name == null || name.trim().isEmpty()) ? "远程电脑" : name.trim();
 
@@ -764,8 +805,9 @@ public class MainActivity extends Activity {
             for (int i = 0; i < existing.length() && next.length() < 10; i++) {
                 JSONObject item = existing.optJSONObject(i);
                 if (item == null) continue;
-                String itemUrl = item.optString("url", "").trim().replaceAll("/+$", "");
+                String itemUrl = siteRoot(item.optString("url", ""));
                 if (!itemUrl.isEmpty() && !itemUrl.equalsIgnoreCase(cleanUrl)) {
+                    item.put("url", itemUrl);
                     next.put(item);
                 }
             }
@@ -903,7 +945,7 @@ public class MainActivity extends Activity {
                 JSONObject item = savedArr.optJSONObject(i);
                 if (item == null) continue;
                 String dName = item.optString("name", "PC");
-                String dUrl = item.optString("url", "");
+                String dUrl = siteRoot(item.optString("url", ""));
                 String dMode = item.optString("mode", MODE_FIXED);
                 if (dUrl.isEmpty()) continue;
 
@@ -953,6 +995,12 @@ public class MainActivity extends Activity {
                     }
                     chatImmersive = immersiveBox.isChecked();
                     prefs.edit().putBoolean(KEY_CHAT_IMMERSIVE, chatImmersive).apply();
+                    if ("/pair".equals(Uri.parse(nextUrl).getPath())) {
+                        handleQrScanPayload(nextUrl);
+                        return;
+                    }
+                    nextUrl = siteRoot(nextUrl);
+                    if (nextUrl.isEmpty()) return;
                     saveActiveDevice(nextUrl, getConnectionMode(), getDeviceName());
                     applySystemBars();
                     probeAndLoadServer(nextUrl, getConnectionMode());
@@ -988,9 +1036,11 @@ public class MainActivity extends Activity {
                         + "• 支持左/右键按住、带虚线引导的按住拖动、短按/长按连点，以及右下/右上角红色 Esc 急停（自动防卡键）。\n\n"
                         + "4. 三指轻触快捷面板\n"
                         + "• 在任意界面三指同时轻触屏幕，即可呼出设置面板：随时扫码、切换固定/临时模式、在多台已保存电脑间切换、或开启极致沉浸全屏。\n\n"
-                        + "5. 工作台效率特性（v2.2.0+）\n"
+                        + "5. 工作台效率特性（v2.2.0–v2.3.0）\n"
                         + "• 左侧抽屉支持按项目折叠/展开会话、记住折叠状态、一键全折/全展以及关键词搜索。\n"
-                        + "• 适配 Antigravity v2.39+ 原生 Sidecar --as-user --model，锁屏后台也可原生续聊与原地切换模型。"
+                        + "• 适配 Antigravity v2.39+ 原生 Sidecar --as-user --model，锁屏后台也可原生续聊与原地切换模型。\n"
+                        + "• 工作时间轴折叠展示每阶段耗时、指令明细与过程图，点击图片打开全屏缩放灯箱，支持 agy-meme v2 表情贴纸。\n"
+                        + "• 30 天滑动续期免重登、固定模式二维码可复用，并适配 Android 13+ 返回手势逐层关闭浮层后双击退出。"
         );
         sv.addView(tv);
 
@@ -1050,6 +1100,13 @@ public class MainActivity extends Activity {
             return;
         }
 
+        Uri scanned = Uri.parse(origin);
+        if (pairPath.isEmpty() && "/pair".equals(scanned.getPath())) {
+            pairPath = "/pair" + (scanned.getEncodedQuery() == null ? "" : "?" + scanned.getEncodedQuery());
+        }
+        String root = siteRoot(origin);
+        if (root.isEmpty()) return;
+        origin = root.substring(0, root.length() - 1);
         final String finalOrigin = origin;
         final String finalLoadUrl = !pairPath.isEmpty() ? (origin + pairPath) : origin;
         final String finalMode = mode;
@@ -1061,6 +1118,7 @@ public class MainActivity extends Activity {
                 fetchAndPinCertTofu(finalOrigin);
             }
             mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 saveActiveDevice(finalOrigin, finalMode, finalName);
                 Toast.makeText(MainActivity.this,
                         "已接入 " + finalName + " (" + finalMode + ")", Toast.LENGTH_SHORT).show();
@@ -1110,7 +1168,7 @@ public class MainActivity extends Activity {
         public String getAppInfo() {
             JSONObject obj = new JSONObject();
             try {
-                obj.put("versionName", "2.2.0");
+                obj.put("versionName", "2.3.0");
                 obj.put("deviceName", getDeviceName());
                 obj.put("connectionMode", getConnectionMode());
                 obj.put("serverUrl", getServerUrl());
@@ -1135,6 +1193,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (requestCode == QR_SCAN_REQ) {
+            scannerOpen = false;
             if (resultCode == RESULT_OK && data != null) {
                 String qrText = data.getStringExtra(QrScanActivity.EXTRA_QR_TEXT);
                 handleQrScanPayload(qrText);
@@ -1147,46 +1206,79 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (customView != null) {
-            webView.getWebChromeClient().onHideCustomView();
-            return;
-        }
-        if (remoteFullscreen) {
-            remoteFullscreen = false;
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-            applySystemBars();
-            webView.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('agypocket-exit-fullscreen'));",
-                    null);
-            return;
-        }
-        if (webView.canGoBack()) {
-            webView.goBack();
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (now - lastBackPressAt < 2000L) {
-            super.onBackPressed();
-        } else {
-            lastBackPressAt = now;
-            Toast.makeText(this, "再按一次返回退出 AgyPocket", Toast.LENGTH_SHORT).show();
-        }
+        handleBackPressed();
     }
 
     @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        webView.saveState(outState);
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() != KeyEvent.ACTION_UP || event.isCanceled()) return true;
+            handleBackPressed();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private void handleBackPressed() {
+        if (scannerOpen || isFinishing() || isDestroyed()) return;
+        long pressedAt = android.os.SystemClock.elapsedRealtime();
+        if (lastBackEventAt > 0L && pressedAt >= lastBackEventAt && pressedAt - lastBackEventAt < 150L) {
+            return;
+        }
+        lastBackEventAt = pressedAt;
+        int generation = backGeneration;
+        String url = webView.getUrl();
+        if (url == null || !url.startsWith("http")) {
+            showExitConfirmation(pressedAt);
+            return;
+        }
+        webView.evaluateJavascript(
+                "window.__agyPocketHandleBack ? window.__agyPocketHandleBack() : 'exit'",
+                result -> {
+                    if (generation != backGeneration || isFinishing() || isDestroyed()) return;
+                    if (result != null && result.contains("handled")) {
+                        lastBackPressAt = 0L;
+                    } else {
+                        showExitConfirmation(pressedAt);
+                    }
+                });
+    }
+
+    private void showExitConfirmation(long now) {
+        if (lastBackPressAt > 0L && now >= lastBackPressAt && now - lastBackPressAt <= 2000L) {
+            lastBackPressAt = 0L;
+            exitWithoutDisconnecting();
+        } else {
+            lastBackPressAt = now;
+            Toast.makeText(this, "再按一次退出应用", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void exitWithoutDisconnecting() {
+        CookieManager.getInstance().flush();
+        finishAffinity();
     }
 
     @Override
     protected void onPause() {
+        backGeneration++;
+        lastBackPressAt = 0L;
         super.onPause();
         CookieManager.getInstance().flush();
     }
 
     @Override
+    protected void onStop() {
+        CookieManager.getInstance().flush();
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && onBackInvokedCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(onBackInvokedCallback);
+            onBackInvokedCallback = null;
+        }
         synchronized (pendingSslHandlers) {
             for (List<SslErrorHandler> handlers : pendingSslHandlers.values()) {
                 for (SslErrorHandler h : handlers) h.cancel();

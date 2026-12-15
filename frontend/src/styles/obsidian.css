@@ -576,6 +576,84 @@ dialog::backdrop {
   padding: var(--bubble-pad-y) var(--bubble-pad-x);
 }
 
+.chat-bubble-intermediate {
+  padding: calc(var(--bubble-pad-y) * 0.85) var(--bubble-pad-x);
+  border-left: 2px solid rgba(96, 165, 250, 0.45);
+  background: rgba(18, 22, 32, 0.46);
+}
+
+:root[data-theme="light"] .chat-bubble-intermediate {
+  background: rgba(255, 255, 255, 0.62);
+  border-left-color: rgba(37, 99, 235, 0.45);
+}
+
+.work-group-card {
+  margin: 0.15rem 0;
+}
+
+.work-divider-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.38rem 0.65rem;
+  border-radius: 0.75rem;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border-glass);
+  text-align: left;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.work-divider-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.085);
+}
+
+.work-divider-btn.is-open {
+  background: rgba(96, 165, 250, 0.1);
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+.work-divider-btn.is-running {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+:root[data-theme="light"] .work-divider-btn {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+:root[data-theme="light"] .work-divider-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.media-thumb-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.45rem;
+}
+
+.media-thumb-card {
+  display: flex;
+  flex-direction: column;
+  width: min(230px, 100%);
+  border-radius: 0.75rem;
+  overflow: hidden;
+  border: 1px solid var(--border-glass);
+  background: rgba(0, 0, 0, 0.28);
+  cursor: zoom-in;
+  transition: transform 120ms ease, border-color 140ms ease;
+}
+
+.media-thumb-card:active {
+  transform: scale(0.98);
+}
+
+.media-thumb-card:hover {
+  border-color: rgba(96, 165, 250, 0.45);
+}
+
 .chat-sticker-img {
   max-width: 112px;
   max-height: 112px;

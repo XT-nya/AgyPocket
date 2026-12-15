@@ -76,20 +76,25 @@ if (-not (Test-Path $Keystore)) {
     if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
 }
 
-Write-Host "[2/6] Compiling Android resources with aapt2..."
-$CompiledRes = Join-Path $ResOut "compiled.zip"
-& $Aapt2 compile --dir (Join-Path $ProjectDir "res") -o $CompiledRes
-if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed with exit code $LASTEXITCODE" }
+Push-Location -LiteralPath $ProjectDir
+try {
+    # Keep non-ASCII parent directories out of aapt2 arguments.
+    Write-Host "[2/6] Compiling Android resources with aapt2..."
+    & $Aapt2 compile --dir res -o build/res/compiled.zip
+    if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed with exit code $LASTEXITCODE" }
 
-Write-Host "[3/6] Linking resources and manifest..."
-$UnalignedApk = Join-Path $BuildDir "unaligned.apk"
-& $Aapt2 link -o $UnalignedApk -I $AndroidJar `
-    --manifest (Join-Path $ProjectDir "AndroidManifest.xml") `
-    --java $GenOut `
-    --min-sdk-version 24 --target-sdk-version 35 `
-    --version-code 3 --version-name "2.2.0" `
-    $CompiledRes
-if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed with exit code $LASTEXITCODE" }
+    Write-Host "[3/6] Linking resources and manifest..."
+    $UnalignedApk = Join-Path $BuildDir "unaligned.apk"
+    & $Aapt2 link -o build/unaligned.apk -I $AndroidJar `
+        --manifest AndroidManifest.xml `
+        --java build/gen `
+        --min-sdk-version 24 --target-sdk-version 35 `
+        --version-code 4 --version-name "2.3.0" `
+        build/res/compiled.zip
+    if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed with exit code $LASTEXITCODE" }
+} finally {
+    Pop-Location
+}
 
 Write-Host "[4/6] Compiling Java sources..."
 $JavaFiles = @(

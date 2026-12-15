@@ -208,6 +208,10 @@ def test_media_sticker_and_file_link_rewriting(isolated_env: Path, tmp_path: Pat
     sticker_dir.mkdir(parents=True, exist_ok=True)
     sticker_file = sticker_dir / "10_流口水_🤤.png"
     sticker_file.write_bytes(b"pngdata")
+    neko_file = sticker_dir / "all-checks-pass.webp"
+    neko_file.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+    jimi_file = sticker_dir / "jimi-start.webp"
+    jimi_file.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
 
     shot = brain_dir / "用户截图.png"
     shot.write_bytes(b"shotdata")
@@ -218,7 +222,15 @@ def test_media_sticker_and_file_link_rewriting(isolated_env: Path, tmp_path: Pat
 
     monkeypatch.setattr(local_sync, "get_default_antigravity_roots", lambda: [agy_root])
     monkeypatch.setattr(local_sync, "get_allowed_media_roots", lambda: [agy_root / "brain", sticker_dir])
-    monkeypatch.setattr(local_sync, "load_sticker_map", lambda: {"流口水": sticker_file})
+    monkeypatch.setattr(
+        local_sync,
+        "load_sticker_map",
+        lambda: {
+            "流口水": sticker_file,
+            "测试全绿通过": neko_file,
+            "吉米启动！": jimi_file,
+        },
+    )
     monkeypatch.setattr(media, "get_allowed_media_roots", lambda: [agy_root / "brain", sticker_dir])
 
     t_path = logs_dir / "transcript.jsonl"
@@ -227,7 +239,7 @@ def test_media_sticker_and_file_link_rewriting(isolated_env: Path, tmp_path: Pat
             "step_index": 0,
             "type": "USER_INPUT",
             "created_at": "2026-11-24T08:00:00Z",
-            "content": "<USER_REQUEST>\n看下这张图 :流口水:\n</USER_REQUEST>",
+            "content": "<USER_REQUEST>\n看下这张图 :流口水: [表情: 吉米启动]\n</USER_REQUEST>",
             "media": [
                 {"uri": shot.as_uri(), "mime_type": "image/png"},
                 {"uri": str(notes), "mime_type": "text/markdown"},
@@ -240,15 +252,18 @@ def test_media_sticker_and_file_link_rewriting(isolated_env: Path, tmp_path: Pat
             "content": (
                 f"![生成结果]({artifact.as_uri()})\n"
                 f"请查看 [notes.md]({notes.as_uri()}#L10-L20) 与 :流口水:\n"
-                "代码块内保留 `:流口水:` 不替换。\n"
-                "```\n:流口水:\n```"
+                "[表情: 测试全绿通过]\n"
+                "[表情：测试全绿通过](https://example.com/ignored.webp)\n"
+                "占位符保持原样：[表情: 描述] [表情: ...]\n"
+                "代码块内保留 `:流口水:` 和 `[表情: 测试全绿通过]` 不替换。\n"
+                "```\n:流口水:\n[表情: 测试全绿通过]\n```"
             ),
         },
     ]
     t_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
 
     aligned = local_sync.align_local_sessions({})
-    assert aligned["items"][0]["fingerprint"].startswith("v4:")
+    assert aligned["items"][0]["fingerprint"].startswith("v6:")
 
     pulled = local_sync.pull_local_sessions([conv_id], {})
     msgs = pulled["synced_sessions"][0]["messages"]
@@ -258,13 +273,18 @@ def test_media_sticker_and_file_link_rewriting(isolated_env: Path, tmp_path: Pat
     assert f"![附件图片](/api/media?path={quote(str(shot.resolve()), safe='')})" in user_content
     assert f"[notes.md](/api/media?path={quote(str(notes.resolve()), safe='')}&download=1)" in user_content
     assert f"![agy-meme · 流口水](/api/media?path={quote(str(sticker_file.resolve()), safe='')})" in user_content
+    assert f"![agy-meme · 吉米启动](/api/media?path={quote(str(jimi_file.resolve()), safe='')})" in user_content
 
     ai_content = msgs[1]["content"]
     assert f"![生成结果](/api/media?path={quote(str(artifact.resolve()), safe='')})" in ai_content
     assert f"[notes.md#L10-L20](/api/media?path={quote(str(notes.resolve()), safe='')}&download=1)" in ai_content
     assert f"![agy-meme · 流口水](/api/media?path={quote(str(sticker_file.resolve()), safe='')})" in ai_content
+    assert ai_content.count(f"![agy-meme · 测试全绿通过](/api/media?path={quote(str(neko_file.resolve()), safe='')})") == 2
+    assert "[表情: 描述]" in ai_content
+    assert "[表情: ...]" in ai_content
     assert "`:流口水:`" in ai_content
-    assert "```\n:流口水:\n```" in ai_content
+    assert "`[表情: 测试全绿通过]`" in ai_content
+    assert "```\n:流口水:\n[表情: 测试全绿通过]\n```" in ai_content
 
 
 def test_parse_agentapi_system_message_and_filter_noise(isolated_env: Path, tmp_path: Path):
@@ -462,3 +482,74 @@ def test_subagent_and_killed_never_leak_and_o1_snapshot(isolated_env: Path, tmp_
     assert snap_idx.project_id == "proj-1"
     assert snap_msgs is not None and len(snap_msgs) == 1
     assert snap_msgs[0].content == "主任务输入"
+
+
+def test_maa_long_turn_and_missed_stop(isolated_env, tmp_path, monkeypatch):
+    import asyncio
+    import time
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+    from app.agy import live_watcher
+    from app.agy.sessions import session_store
+
+    root = tmp_path / "antigravity"
+    root.mkdir()
+    cid, path = _make_fake_agy_root(root)
+    with sqlite3.connect(root / "conversation_summaries.db") as db:
+        db.execute("ALTER TABLE conversation_summaries ADD COLUMN status TEXT DEFAULT 'RUNNING'")
+        db.execute("ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle INTEGER DEFAULT 1")
+    monkeypatch.setattr(local_sync, "get_default_antigravity_roots", lambda: [root])
+    monkeypatch.setattr(live_watcher, "read_conversation_telemetry", lambda _: {})
+    broadcast = AsyncMock()
+    monkeypatch.setattr(live_watcher.approval_manager, "broadcast", broadcast)
+    start = int(time.time()) - 1500
+    target = r"D:\目录\截图.png"
+    calls = [{"name": "read_file", "args": {"Path": json.dumps(target)}}]
+    rows = []
+
+    def add(seconds, typ="PLANNER_RESPONSE", status="DONE", **fields):
+        rows.append(dict(type=typ, step_index=len(rows), status=status,
+                         created_at=datetime.fromtimestamp(start + seconds, timezone.utc).isoformat(), **fields))
+        path.write_text("".join(json.dumps(x) + "\n" for x in rows), encoding="utf8")
+
+    add(0, "USER_INPUT", content="检查")
+    add(2, thinking="开始", tool_calls=calls)
+    add(5, "GENERIC", "RUNNING")
+    add(12, content="第一段")
+    add(1498, tool_calls=calls * 22)
+    sess = local_sync.pull_local_sessions([cid])["synced_sessions"][0]
+    assert sess["app_status"] == "running"
+    assert sess["messages"][-1]["status"] == "streaming"
+    watcher = live_watcher.DesktopLiveCoordinator()
+    watcher._active_sessions.add(sess["id"])
+    add(1500, content="完成")
+    assert asyncio.run(watcher._sync_once(sess["id"], cid)) == "idle"
+    saved = session_store.get_session(sess["id"])
+    assert saved.app_status == "idle" and not watcher.is_running(saved.id)
+    reply = saved.messages[-1]
+    assert reply.status == "done" and reply.work_duration_sec == 1500
+    assert reply.started_at == start and reply.finished_at == start + 1500
+    assert reply.step_count == 5 and reply.tool_count == 23
+    assert reply.content == "第一段\n\n完成"
+    assert reply.cards[0]["data"]["args"]["Path"] == target
+    assert target in reply.cards[0]["data"]["summary"]
+    assert len(reply.cards) == 21
+    first, progress, second, final = reply.timeline
+    assert first["duration_sec"] == 12 and first["step_count"] == 2
+    assert progress["is_intermediate"] and not final["is_intermediate"]
+    assert len(second["cards"]) == 22 and second["duration_sec"] == 1488
+    events = [call.args[0] for call in broadcast.call_args_list]
+    assert [e["type"] for e in events] == ["session_synced", "run_done"]
+    assert events[0]["session"]["messages"][-1]["timeline"] == reply.timeline
+    assert events[-1]["app_status"] == "idle"
+    add(1501, "GENERIC", "RUNNING")
+    assert asyncio.run(watcher._sync_once(saved.id, cid)) == "running"
+    assert asyncio.run(watcher._sync_once(saved.id, cid, force_idle=True)) == "idle"
+    assert asyncio.run(watcher._sync_once(saved.id, cid)) == "idle"
+    assert reply.timeline[1]["is_intermediate"] is True
+    assert reply.timeline[-1]["is_intermediate"] is False
+    add(1502, "GENERIC", "RUNNING")
+    assert local_sync.get_single_conversation_snapshot(cid)[0].app_status == "running"
+    monkeypatch.setattr(time, "time", lambda: start + 1900)
+    assert local_sync.get_single_conversation_snapshot(cid)[0].app_status == "idle"
+

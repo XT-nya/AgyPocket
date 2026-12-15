@@ -90,3 +90,112 @@ def test_decode_local_path_handles_encoded_uri_and_line_fragment():
     assert path_str.lower().endswith("笔记.md")
     assert frag == "#L10-L25"
     assert media.decode_local_path("https://example.com/a.png") == ("", "")
+
+
+def test_load_agy_meme_v2_pack_and_serve_webp(client: TestClient, tmp_path: Path, monkeypatch):
+    import json
+
+    packs_root = tmp_path / "meme-packs"
+    pack_dir = packs_root / "gemini-neko"
+    img_dir = pack_dir / "memes" / "happy"
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    webp_bytes = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00"
+    ok_img = img_dir / "all-checks-pass.webp"
+    ok_img.write_bytes(webp_bytes)
+
+    outside_img = tmp_path / "escape.webp"
+    outside_img.write_bytes(webp_bytes)
+
+    (pack_dir / "memes.json").write_text(
+        json.dumps(
+            {
+                "manifest": {"id": "gemini-neko"},
+                "memes": [
+                    {
+                        "path": "memes/happy/all-checks-pass.webp",
+                        "file_name": "all-checks-pass.webp",
+                        "caption": "测试全绿通过",
+                    },
+                    {
+                        "path": "../../escape.webp",
+                        "file_name": "escape.webp",
+                        "caption": "越权图",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    sticker_map = media.load_sticker_map(
+        assets_dir=tmp_path / "empty_v1_assets",
+        data_dir=tmp_path / "empty_v1_data",
+        packs_dirs=[packs_root],
+    )
+    assert sticker_map.get("测试全绿通过") == ok_img.resolve()
+    assert sticker_map.get("all-checks-pass") == ok_img.resolve()
+    assert "越权图" not in sticker_map
+
+    rewritten = media.rewrite_markdown_media(
+        "完成啦！\n[表情: 测试全绿通过]",
+        allowed_roots=[packs_root],
+        sticker_map=sticker_map,
+    )
+    assert f"![agy-meme · 测试全绿通过](/api/media?path={quote(str(ok_img.resolve()), safe='')})" in rewritten
+
+    monkeypatch.setattr(media, "get_allowed_media_roots", lambda: [packs_root.resolve()])
+    assert client.post("/api/auth/setup", json={"passphrase": "StrongPassword123"}).status_code == 200
+    r = client.get("/api/media", params={"path": str(ok_img.resolve())})
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("image/webp")
+    assert r.content == webp_bytes
+
+
+def test_encoded_markdown_and_transcript_media(client, tmp_path, monkeypatch):
+    import base64
+    import json
+    from app.agy import local_sync
+
+    ws = tmp_path / "工作 空间"
+    ws.mkdir()
+    _setup_auth_and_workspace(client, ws)
+    img = ws / "截图.png"
+    img.write_bytes(PNG_1X1)
+    url = media.build_media_url(img.resolve())
+    encoded = quote(str(img), safe="")
+    for target in [img.name, img.as_uri(), str(img), encoded, url, str(img)[:1].lower() + str(img)[1:]]:
+        for prefix in ["", "!"]:
+            md = media.rewrite_markdown_media(f"{prefix}[截图]({target})", [ws], {})
+            assert md == f"![截图]({url})"
+    assert client.get(url).content == PNG_1X1
+    monkeypatch.setattr(media, "PROJECT_ROOT", tmp_path)
+    scratch = tmp_path / "config" / "scratch"
+    scratch.mkdir(parents=True)
+    shot = scratch / "预览.png"
+    shot.write_bytes(PNG_1X1)
+    assert client.get(media.build_media_url(shot)).content == PNG_1X1
+    hidden = tmp_path / "config" / "hidden.png"
+    hidden.write_bytes(PNG_1X1)
+    assert client.get(media.build_media_url(hidden)).status_code == 403
+    path = tmp_path / "transcript.jsonl"
+    path.write_text("\n".join(map(json.dumps, [
+        dict(type="USER_INPUT", content="图", media=[str(img)]),
+        dict(type="PLANNER_RESPONSE", content="检查中"),
+        dict(type="GENERIC", media=[dict(mime_type="image/png", data=base64.b64encode(PNG_1X1).decode())]),
+        dict(type="PLANNER_RESPONSE", content="完成"),
+    ])), encoding="utf8")
+    user, reply = local_sync.parse_transcript_messages(path)
+    assert user.media[0]["url"] == url
+    assert reply.timeline[-2] == {"type": "media", "items": reply.media}
+    item = reply.media[0]
+    assert item["kind"] == "image" and item["mime"] == "image/png"
+    assert client.get(item["url"]).content == PNG_1X1
+    for ext, mime in [("jpg", "image/jpeg"), ("gif", "image/gif"), ("svg", "image/svg+xml")]:
+        file = ws / f"图.{ext}"
+        file.write_bytes(b"test")
+        response = client.get(media.build_media_url(file))
+        assert response.headers["content-type"].startswith(mime)
+        assert response.headers["cache-control"] == "private, max-age=3600"
+

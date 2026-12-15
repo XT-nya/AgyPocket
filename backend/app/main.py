@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import mimetypes
+import re
 import os
 import socket
 import uuid
@@ -56,7 +58,8 @@ from app.desktop.screen import capture_screen_frame, list_monitors, save_scratch
 from app.desktop.uia import scan_controls
 from app.plugins.registry import plugin_registry
 from app.security.auth import (
-    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    authenticated_token,
     PairingTokenStore,
     clear_session_cookies,
     hash_passphrase,
@@ -65,13 +68,27 @@ from app.security.auth import (
     require_authenticated_request,
     revoke_all_sessions,
     verify_passphrase,
-    verify_session_token,
+    revoke_device,
     verify_ws_authenticated,
 )
 from app.security.ratelimit import AuthRateLimiter, extract_client_ip
 from app.security.totp import begin_totp_setup, disable_totp, enable_totp, verify_totp_code
 from app.tunnel.manager import tunnel_manager
 
+class _RedactLinkTokens(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                re.sub(r"([?&](?:t|token)=)[^&\s]+", r"\1[redacted]", arg)
+                if isinstance(arg, str) else arg for arg in record.args
+            )
+        return True
+
+
+for _logger in ("uvicorn.access", "uvicorn.error"):
+    logging.getLogger(_logger).addFilter(_RedactLinkTokens())
+
+WS_HEARTBEAT_SECONDS = 20
 pairing_store = PairingTokenStore()
 auth_rate_limiter = AuthRateLimiter(max_failures=5, window_seconds=600, lockout_seconds=900)
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
@@ -102,6 +119,11 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = "camera=(), microphone=()"
+    token = getattr(request.state, "auth_token", "")
+    if token and response.status_code < 400 and request.url.path not in {"/api/auth/logout", "/api/auth/revoke-all", "/api/auth/renew"}:
+        issue_session_cookies(response, request, load_auth_store(), token)
+    if request.url.path.startswith("/api/auth/") or request.url.path == "/pair":
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -240,14 +262,18 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/api/auth/status")
-def auth_status(request: Request) -> dict[str, Any]:
+def auth_status(request: Request, response: Response) -> dict[str, Any]:
     store = load_auth_store()
     settings = load_settings()
     needs_setup = not bool(store.passphrase_hash)
-    session_cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
-    authenticated = (not needs_setup) and verify_session_token(session_cookie, store)
+    token = authenticated_token(request, store)
+    authenticated = bool(token)
+    csrf = issue_session_cookies(response, request, store, token) if token else None
     return {
         "authenticated": authenticated,
+        "device_token": token or None,
+        "csrf_token": csrf,
+        "expires_in": SESSION_TTL_SECONDS if token else 0,
         "needs_setup": needs_setup,
         "totp_enabled": store.totp_enabled,
         "is_loopback": is_direct_loopback(request),
@@ -268,7 +294,7 @@ def auth_setup(req: SetupAuthReq, request: Request, response: Response) -> dict[
     store.passphrase_hash = hash_hex
     save_auth_store(store)
     csrf = issue_session_cookies(response, request, store)
-    return {"ok": True, "csrf_token": csrf}
+    return {"ok": True, "csrf_token": csrf, "device_token": request.state.device_token, "expires_in": SESSION_TTL_SECONDS}
 
 
 @app.post("/api/auth/login")
@@ -314,11 +340,20 @@ def auth_login(req: LoginReq, request: Request, response: Response) -> dict[str,
 
     auth_rate_limiter.reset(client_ip)
     csrf = issue_session_cookies(response, request, store)
-    return {"ok": True, "csrf_token": csrf}
+    return {"ok": True, "csrf_token": csrf, "device_token": request.state.device_token, "expires_in": SESSION_TTL_SECONDS}
+
+
+@app.post("/api/auth/renew")
+def renew_session(request: Request, response: Response, store=Depends(require_authenticated_request)) -> dict[str, Any]:
+    return auth_status(request, response)
 
 
 @app.post("/api/auth/logout")
 def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+    token = authenticated_token(request, load_auth_store())
+    if token:
+        require_authenticated_request(request)
+        revoke_device(token)
     clear_session_cookies(response, request)
     return {"ok": True}
 
@@ -328,24 +363,26 @@ def auth_revoke_all(request: Request, response: Response) -> dict[str, Any]:
     if not is_direct_loopback(request):
         require_authenticated_request(request)
     revoke_all_sessions()
+    pairing_store.clear_temporary()
     clear_session_cookies(response, request)
     return {"ok": True, "message": "已注销所有已登录设备"}
 
 
 @app.post("/api/auth/pair-token")
-def create_pair_token(request: Request) -> dict[str, Any]:
+def create_pair_token(request: Request, reset: bool = False) -> dict[str, Any]:
     if not is_direct_loopback(request):
         require_authenticated_request(request)
     store = load_auth_store()
     if not store.passphrase_hash:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please configure passphrase first")
     settings = load_settings()
-    token, expires_at = pairing_store.create()
+    token, expires_at = pairing_store.create(fixed=settings.connection_mode == "fixed", reset=reset)
     pair_path = f"/pair?t={token}"
     qr_path = f"/pair?t={token}&mode={settings.connection_mode}&name={quote(settings.device_name, safe='')}"
     return {
         "token": token,
         "expires_at": expires_at,
+        "reusable": settings.connection_mode == "fixed",
         "pair_path": pair_path,
         "mode": settings.connection_mode,
         "device_name": settings.device_name,
@@ -355,6 +392,12 @@ def create_pair_token(request: Request) -> dict[str, Any]:
 
 @app.get("/pair")
 def pair_with_token(request: Request, t: str = Query(default="")) -> Response:
+    store = load_auth_store()
+    existing = authenticated_token(request, store)
+    if existing:
+        redirect = RedirectResponse(url="/", status_code=302)
+        issue_session_cookies(redirect, request, store, existing)
+        return redirect
     client_ip = extract_client_ip(request)
     rate = auth_rate_limiter.check(client_ip)
     if not rate.allowed:
@@ -362,17 +405,16 @@ def pair_with_token(request: Request, t: str = Query(default="")) -> Response:
             content=f"<h3>验证锁定中</h3><p>请 {rate.retry_after_seconds} 秒后再试。</p>",
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         )
-    store = load_auth_store()
     if not store.passphrase_hash:
         return HTMLResponse(content="<h3>请先在电脑端完成初始化口令设置</h3>", status_code=400)
-    if not pairing_store.consume(t):
+    if not pairing_store.consume(t, fixed=load_settings().connection_mode == "fixed"):
         auth_rate_limiter.record_failure(client_ip)
         return HTMLResponse(
             content=(
                 "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
                 "<body style='background:#0a0c12;color:#e5e7eb;font-family:sans-serif;padding:2rem;text-align:center'>"
                 "<h2>配对码已过期或已使用</h2>"
-                "<p>一次性扫码令牌仅 2 分钟有效且只能使用一次。请在电脑端按 [R] 刷新二维码，或手动访问首页输入访问口令。</p>"
+                "<p>请使用电脑端最新配对码，或访问首页输入访问口令。</p>"
                 "<a href='/' style='color:#60a5fa'>前往口令登录页 →</a>"
                 "</body></html>"
             ),
@@ -497,9 +539,18 @@ def set_default_project(
 @app.get("/api/models")
 async def get_models(
     refresh: bool = Query(default=False),
+    session_id: str = "",
     _store=Depends(require_authenticated_request),
 ) -> dict[str, Any]:
-    return await model_catalog_service.get_catalog(force_refresh=refresh)
+    catalog = await model_catalog_service.get_catalog(force_refresh=refresh)
+    settings = load_settings()
+    sess = session_store.get_session(session_id) if session_id else None
+    current = (sess.active_model or sess.model or settings.model) if sess else settings.model
+    for key, raw in (("default", settings.model), ("current", current)):
+        slug = model_catalog_service.resolve_model_slug(raw) or raw
+        catalog[key + "_model_id"] = slug
+        catalog[key + "_model_name"] = model_catalog_service.resolve_display_label(slug)
+    return catalog
 
 
 @app.get("/api/bridge/status")
@@ -588,7 +639,10 @@ async def internal_hook_event(
 
 @app.get("/api/sessions")
 def list_sessions(_store=Depends(require_authenticated_request)) -> dict[str, Any]:
-    return {"sessions": session_store.list_sessions()}
+    sessions = session_store.list_sessions()
+    for item in sessions:
+        item["running"] = item.get("app_status") == "running"
+    return {"sessions": sessions}
 
 
 @app.post("/api/sessions")
@@ -613,7 +667,8 @@ def get_session(session_id: str, _store=Depends(require_authenticated_request)) 
     telemetry = read_conversation_telemetry(sess.agy_conversation_id) if sess.agy_conversation_id else None
     return {
         "session": sess.model_dump(),
-        "running": live_coordinator.is_running(session_id),
+        "running": sess.app_status == "running",
+        "app_status": sess.app_status,
         "telemetry": telemetry,
     }
 
@@ -694,10 +749,13 @@ def sync_local_pull(
 
 @app.get("/api/media")
 def get_local_media(
+    request: Request,
     path: str = Query(min_length=1),
     download: bool = Query(default=False),
-    _store=Depends(require_authenticated_request),
 ) -> Response:
+    store = load_auth_store()
+    if not store.passphrase_hash or not authenticated_token(request, store, allow_query=True):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session")
     try:
         resolved = resolve_allowed_media_path(path)
     except PermissionError as exc:
@@ -876,8 +934,26 @@ async def ws_chat(websocket: WebSocket) -> None:
             except Exception:
                 pass
 
+    async def send_snapshot() -> None:
+        sessions = await asyncio.to_thread(session_store.list_sessions)
+        for session in sessions:
+            session["running"] = session.get("app_status") == "running"
+        await safe_send({"type": "session_snapshot", "sessions": sessions,
+                         "running": any(item["running"] for item in sessions)})
+
+    async def heartbeat() -> None:
+        while True:
+            await asyncio.sleep(WS_HEARTBEAT_SECONDS)
+            if not verify_ws_authenticated(websocket):
+                await websocket.close(code=4401)
+                return
+            await safe_send({"type": "ping"})
+            await send_snapshot()
+
+    heartbeat_task = asyncio.create_task(heartbeat())
     approval_manager.register_ws(client_id, safe_send)
     try:
+        await send_snapshot()
         # Push any pending remote approvals immediately upon connect when non-empty
         pending = approval_manager.list_pending()
         if pending:
@@ -889,10 +965,15 @@ async def ws_chat(websocket: WebSocket) -> None:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(msg, dict):
+                continue
             mtype = msg.get("type")
             if mtype == "ping":
                 await safe_send({"type": "pong"})
+            elif mtype == "pong":
+                continue
             elif mtype == "hello":
+                await send_snapshot()
                 bridge_st = await bridge_client.get_status()
                 await safe_send({"type": "bridge_status", "bridge": bridge_st})
             elif mtype == "abort":
@@ -902,8 +983,12 @@ async def ws_chat(websocket: WebSocket) -> None:
             elif mtype == "watch_session":
                 sid = str(msg.get("session_id") or "")
                 sess = session_store.get_session(sid) if sid else None
-                if sess and sess.agy_conversation_id:
-                    live_coordinator.ensure_watching(sess.id, sess.agy_conversation_id)
+                if sess:
+                    await safe_send({"type": "session_synced", "session_id": sid,
+                                     "session": sess.model_dump(), "app_status": sess.app_status,
+                                     "running": sess.app_status == "running"})
+                    if sess.agy_conversation_id:
+                        live_coordinator.ensure_watching(sess.id, sess.agy_conversation_id)
             elif mtype == "approval_decide":
                 aid = str(msg.get("approval_id") or "")
                 dec = str(msg.get("decision") or "allow")
@@ -952,6 +1037,8 @@ async def ws_chat(websocket: WebSocket) -> None:
         pass
     finally:
         approval_manager.unregister_ws(client_id)
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
 
 
 @app.websocket("/ws/desktop")
