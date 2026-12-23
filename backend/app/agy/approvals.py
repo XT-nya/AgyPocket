@@ -220,5 +220,24 @@ class ApprovalManager:
         )
         return True
 
+    async def deny_for_conversation(
+        self,
+        conversation_id: str,
+        reason: str = "用户已从 AgyPocket 手机端暂停当前任务",
+    ) -> int:
+        cid = (conversation_id or "").strip()
+        if not cid:
+            return 0
+        targets = [
+            item.approval_id
+            for item in list(self._pending.values())
+            if item.status == "pending" and item.conversation_id == cid
+        ]
+        count = 0
+        for aid in targets:
+            if await self.resolve(aid, "deny", reason=reason):
+                count += 1
+        return count
+
 
 approval_manager = ApprovalManager()

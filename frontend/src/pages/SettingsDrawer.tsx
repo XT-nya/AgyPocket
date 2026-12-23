@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Blocks,
   BookOpen,
+  Check,
   Download,
   Globe,
   LogOut,
@@ -35,14 +36,18 @@ import {
 } from '../utils/displayPrefs';
 import {
   DEFAULT_REMOTE_PREFS,
+  QUALITY_PRESET_OPTIONS,
   RAPID_CLICK_OPTIONS,
   type RemotePrefs,
   TOOLBAR_BUTTON_ITEMS,
 } from '../utils/remotePrefs';
 
-export type ThemeChoice = 'dark' | 'light' | 'light dark';
+import { THEMES, type ThemeChoice } from '../utils/theme';
+import { CodexCacheSettings } from '../components/CodexCacheSettings';
+import type { CodexCache } from '../storage/codexCache';
 
 interface SettingsDrawerProps {
+  codexCache?: CodexCache;
   open: boolean;
   onClose: () => void;
   settings: SettingsData | null;
@@ -89,6 +94,7 @@ const APPROVAL_POLICIES: Array<{
 ];
 
 export function SettingsDrawer({
+  codexCache,
   open,
   onClose,
   settings,
@@ -268,6 +274,8 @@ export function SettingsDrawer({
             <span className="text-[11px] opacity-80">配对 / 穿透 / 手势指南 →</span>
           </button>
 
+          {open && codexCache && <CodexCacheSettings cache={codexCache} />}
+
           {/* 1. Antigravity Desktop Bridge Status */}
           <section className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -323,6 +331,9 @@ export function SettingsDrawer({
               <Shield className="w-4 h-4 text-sky-400" />
               <span>手机端工具权限审批策略</span>
             </div>
+            <p className="text-xs opacity-75 leading-relaxed">
+              下列自动审批规则适用于反重力。Codex 开启「权限跟随电脑」后，是否需要审批由桌面会话决定。需要确认的请求仍由用户处理，电脑发起的任务在电脑端审批。
+            </p>
             <div className="grid grid-cols-1 gap-2">
               {APPROVAL_POLICIES.map((pol) => {
                 const active = (settings?.approval_policy || 'remote_smart') === pol.id;
@@ -352,7 +363,7 @@ export function SettingsDrawer({
           <section className="space-y-2.5">
             <div className="flex items-center gap-1.5 font-semibold text-sm">
               <MessageSquare className="w-4 h-4 text-sky-400" />
-              <span>手机发送消息同步方式</span>
+              <span>反重力消息同步方式</span>
             </div>
             <div className="grid grid-cols-1 gap-2">
               {(
@@ -392,7 +403,7 @@ export function SettingsDrawer({
 
           {/* 3. Default Model (Visual Picker) & Workspace */}
           <section className="space-y-2.5">
-            <div className="font-semibold text-sm">默认模型与工作区</div>
+            <div className="font-semibold text-sm">反重力默认模型与工作区</div>
             <div className="space-y-2.5 glass-panel rounded-2xl p-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -440,23 +451,17 @@ export function SettingsDrawer({
               <span>外观与远程电脑电源</span>
             </div>
             <div className="glass-panel rounded-2xl p-3 space-y-3">
-              <div className="grid grid-cols-3 gap-1.5">
-                {(
-                  [
-                    ['dark', '黑曜深色'],
-                    ['light', '霜白浅色'],
-                    ['light dark', '跟随系统'],
-                  ] as const
-                ).map(([val, lbl]) => (
+              <div className="pocket-themes" role="group" aria-label="主题颜色">
+                {THEMES.map(([val, lbl]) => (
                   <button
                     key={val}
                     type="button"
+                    aria-pressed={theme === val}
                     onClick={() => onChangeTheme(val)}
-                    className={`min-h-[38px] rounded-xl border font-medium ${
-                      theme === val ? 'bg-violet-500/25 border-violet-400/50' : 'bg-white/5 border-white/10'
-                    }`}
                   >
+                    <span aria-hidden="true" data-swatch={val} />
                     {lbl}
+                    {theme === val && <Check aria-hidden="true" size={15} strokeWidth={2.5} />}
                   </button>
                 ))}
               </div>
@@ -634,6 +639,27 @@ export function SettingsDrawer({
                 </div>
                 <div className="text-[11px] opacity-65 leading-relaxed">
                   自由留白模式下 1.0x 也可拖动画面，手指在留白区起手也能轻松点到关闭按钮、任务栏与屏幕边角。
+                </div>
+              </div>
+
+              <div className="space-y-1.5 pt-2 border-t border-white/10">
+                <div className="opacity-75">默认画面清晰度（自动记忆）</div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {QUALITY_PRESET_OPTIONS.map((opt) => {
+                    const active = remotePrefs.qualityPreset === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => onChangeRemotePrefs({ ...remotePrefs, qualityPreset: opt.value })}
+                        className={`min-h-[36px] rounded-xl border font-medium transition ${
+                          active ? 'bg-sky-500/25 border-sky-400/50 text-sky-100' : 'bg-white/5 border-white/10'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

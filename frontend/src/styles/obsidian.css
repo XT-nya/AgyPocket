@@ -20,9 +20,21 @@
 
   --accent-dark: #60a5fa;
   --accent-light: #2563eb;
+  --accent-soft: rgb(96 165 250 / 14%);
+  --action-fill: var(--accent);
+  --action-ink: #071b38;
+  --warning: #ffd494;
+  --danger: #ff9eac;
   --prism-a: #60a5fa;
   --prism-b: #a78bfa;
   --prism-c: #38bdf8;
+  --prism-border: linear-gradient(135deg, rgba(96, 165, 250, 0.45), rgba(167, 139, 250, 0.35), rgba(56, 189, 248, 0.35));
+  --canvas-glow:
+    radial-gradient(circle at 18% 8%, rgba(96, 165, 250, 0.14), transparent 42%),
+    radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.12), transparent 38%),
+    radial-gradient(circle at 50% 92%, rgba(56, 189, 248, 0.08), transparent 46%);
+  --panel-effect: blur(18px) saturate(150%);
+  --elevated-effect: blur(22px) saturate(160%);
   --prism-cobalt: #4285f4;
   --prism-iris: #9b72cb;
   --prism-coral: #ea4335;
@@ -86,8 +98,32 @@
   }
 }
 
-:root[data-theme="light"] {
+:root[data-theme="mint"] {
+  --bg-canvas-dark: #0b111a;
+  --bg-glass-dark: #121c28;
+  --bg-elevated-dark: #1a2634;
+  --border-glass-dark: rgb(178 205 235 / 14%);
+  --text-main-dark: #edf3f7;
+  --text-muted-dark: #99aabd;
+  --accent-dark: #53dfc3;
+  --accent-soft: rgb(83 223 195 / 12%);
+  --action-ink: #082622;
+  --prism-a: #53dfc3;
+  --prism-b: #85cbef;
+  --prism-c: #99b2ff;
+  --prism-border: linear-gradient(135deg, rgb(83 223 195 / 40%), transparent, rgb(133 203 239 / 30%));
+  --canvas-glow: none;
+  --panel-effect: none;
+  --elevated-effect: none;
+}
+
+:root[data-theme="light"],
+:root[data-theme="system"][data-appearance="light"] {
   color-scheme: light;
+  --accent-soft: rgb(37 99 235 / 10%);
+  --action-ink: #fff;
+  --warning: #8d4e00;
+  --danger: #ae1a3b;
   --bg-canvas: var(--bg-canvas-light);
   --bg-glass: var(--bg-glass-light);
   --bg-elevated: var(--bg-elevated-light);
@@ -99,7 +135,9 @@
   --sb-track: var(--sb-track-light);
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+:root[data-theme="mint"],
+:root[data-theme="system"][data-appearance="dark"] {
   color-scheme: dark;
   --bg-canvas: var(--bg-canvas-dark);
   --bg-glass: var(--bg-glass-dark);
@@ -111,6 +149,60 @@
   --sb-thumb: var(--sb-thumb-dark);
   --sb-track: var(--sb-track-dark);
 }
+
+/* The existing controls use Tailwind tones. Only retint the controls,
+   leaving desktop frames, lightboxes and full-screen overlays dark. */
+:root[data-theme="mint"] :where(#workspace-chat, #workspace-desktop > div:not(.fixed) > div:not(.relative), dialog) {
+  --color-sky-100: #d5fdf6;
+  --color-sky-200: #a4f2e4;
+  --color-sky-300: #72e7d2;
+  --color-sky-400: #53dfc3;
+  --color-sky-500: #1eaf97;
+}
+:root[data-appearance="light"] :where(
+  #workspace-chat > div > div:not(.fixed),
+  #workspace-desktop > div:not(.fixed) > div:not(.relative),
+  dialog
+) {
+  --color-sky-100: #1e3a8a;
+  --color-sky-200: #1e40af;
+  --color-sky-300: #1d4ed8;
+  --color-sky-400: #2259c3;
+  --color-sky-500: #2563eb;
+  --color-slate-100: #172638;
+  --color-slate-200: #20364b;
+  --color-slate-300: #354d62;
+  --color-slate-400: #46617c;
+  --color-amber-100: #6d3900;
+  --color-amber-200: #794300;
+  --color-amber-300: #874400;
+  --color-amber-400: #904800;
+  --color-emerald-100: #054832;
+  --color-emerald-200: #00553c;
+  --color-emerald-300: #006144;
+  --color-emerald-400: #02744e;
+  --color-violet-100: #452285;
+  --color-violet-200: #513093;
+  --color-violet-300: #5939a3;
+  --color-violet-400: #6948ba;
+  --color-rose-100: #831b36;
+  --color-rose-200: #931634;
+  --color-rose-300: #ae1a3b;
+  --color-rose-400: #be1d46;
+  --color-indigo-300: #4c3ca6;
+}
+:root[data-appearance="light"] :where(.glass-panel, .glass-elevated, dialog, #workspace-chat, #workspace-desktop > div:not(.fixed))
+  :is(.bg-black\/20, .bg-black\/25, .bg-black\/30, .bg-black\/35) {
+  background-color: rgb(16 56 79 / 5%);
+}
+:root[data-appearance="light"] :where(.glass-panel, .glass-elevated, dialog, #workspace-chat, #workspace-desktop > div:not(.fixed))
+  :is(.border-white\/10, .border-white\/15) { border-color: var(--border-glass); }
+:root[data-appearance="light"] .media-thumb-card { background: var(--bg-glass); }
+:root[data-appearance="light"] .bg-black\/65.text-slate-200 { color: #edf3f7; }
+#workspace-desktop > div.fixed,
+#workspace-desktop > div > .relative { color: #edf3f7; }
+#workspace-desktop .glass-panel { color: var(--text-main); }
+#workspace-desktop input { min-width: 0; }
 
 html,
 body,
@@ -127,25 +219,22 @@ body,
   touch-action: manipulation;
 }
 
-.obsidian-bg {
+.obsidian-bg, .pocket-login, .pocket-connecting {
   background-color: var(--bg-canvas);
-  background-image:
-    radial-gradient(circle at 18% 8%, rgba(96, 165, 250, 0.14), transparent 42%),
-    radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.12), transparent 38%),
-    radial-gradient(circle at 50% 92%, rgba(56, 189, 248, 0.08), transparent 46%);
+  background-image: var(--canvas-glow);
 }
 
 .glass-panel {
   background: var(--bg-glass);
-  backdrop-filter: blur(18px) saturate(150%);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: var(--panel-effect);
+  -webkit-backdrop-filter: var(--panel-effect);
   border: 1px solid var(--border-glass);
 }
 
 .glass-elevated {
   background: var(--bg-elevated);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: var(--elevated-effect);
+  -webkit-backdrop-filter: var(--elevated-effect);
   border: 1px solid var(--border-glass);
 }
 
@@ -158,7 +247,7 @@ body,
   inset: 0;
   border-radius: inherit;
   padding: 1px;
-  background: linear-gradient(135deg, rgba(96, 165, 250, 0.45), rgba(167, 139, 250, 0.35), rgba(56, 189, 248, 0.35));
+  background: var(--prism-border);
   -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
@@ -180,32 +269,34 @@ body,
   animation: prism-breathe 2s ease-in-out infinite;
 }
 
-/* ── Rainbow Prism Rail (bottom composer top accent line) ── */
+/* Running indicator above the composer */
 @keyframes prism-rail-flow {
   0% { background-position: 0% 50%; }
   100% { background-position: 200% 50%; }
 }
 
 .prism-rainbow-rail {
-  height: 2px;
+  height: 1px;
   width: 100%;
-  background: linear-gradient(
-    90deg var(--in-oklab),
-    rgba(96, 165, 250, 0.2) 0%,
-    #60a5fa 18%,
-    #9b72cb 44%,
-    #ea4335 72%,
-    #fbbc04 92%,
-    rgba(251, 188, 4, 0.25) 100%
-  );
-  background-size: 200% 100%;
-  transition: filter 220ms ease, height 220ms ease;
+  background: var(--border-glass);
 }
 
 .prism-rainbow-rail[data-busy="true"] {
-  height: 2.5px;
+  height: 2px;
+  background: linear-gradient(90deg, var(--border-glass), var(--prism-a), var(--prism-b), var(--border-glass));
+  background-size: 200% 100%;
   animation: prism-rail-flow 2.4s linear infinite;
-  filter: drop-shadow(0 0 6px rgba(96, 165, 250, 0.65));
+}
+
+:root[data-appearance="dark"]:not([data-theme="mint"]) .prism-rainbow-rail {
+  height: 2px;
+  background: linear-gradient(90deg var(--in-oklab), rgba(96,165,250,.2), #60a5fa 18%, #9b72cb 44%, #ea4335 72%, #fbbc04 92%, rgba(251,188,4,.25));
+  background-size: 200% 100%;
+  transition: filter 220ms ease, height 220ms ease;
+}
+:root[data-appearance="dark"]:not([data-theme="mint"]) .prism-rainbow-rail[data-busy="true"] {
+  height: 2.5px;
+  filter: drop-shadow(0 0 6px rgba(96,165,250,.65));
 }
 
 /* ── Bottom Capsule Bar Reasoning FX ── */
@@ -232,9 +323,7 @@ body,
 }
 
 .capsule-reasoning-active {
-  box-shadow:
-    0 0 18px -4px rgba(66, 133, 244, 0.45),
-    0 0 12px -4px rgba(155, 114, 203, 0.35);
+  box-shadow: 0 0 18px -4px var(--accent-soft);
 }
 
 .capsule-reasoning-active .capsule-beam-ring {
@@ -260,10 +349,9 @@ body,
     from 0deg,
     transparent 0%,
     transparent 38%,
-    #4285f4 54%,
-    #9b72cb 70%,
-    #ea4335 84%,
-    #fbbc04 94%,
+    var(--prism-c) 54%,
+    var(--prism-b) 70%,
+    var(--prism-a) 94%,
     #ffffff 98%,
     transparent 100%
   );
@@ -582,7 +670,7 @@ dialog::backdrop {
   background: rgba(18, 22, 32, 0.46);
 }
 
-:root[data-theme="light"] .chat-bubble-intermediate {
+:root[data-appearance="light"] .chat-bubble-intermediate {
   background: rgba(255, 255, 255, 0.62);
   border-left-color: rgba(37, 99, 235, 0.45);
 }
@@ -619,11 +707,11 @@ dialog::backdrop {
   border-color: rgba(56, 189, 248, 0.35);
 }
 
-:root[data-theme="light"] .work-divider-btn {
+:root[data-appearance="light"] .work-divider-btn {
   background: rgba(15, 23, 42, 0.045);
 }
 
-:root[data-theme="light"] .work-divider-btn:hover:not(:disabled) {
+:root[data-appearance="light"] .work-divider-btn:hover:not(:disabled) {
   background: rgba(15, 23, 42, 0.08);
 }
 

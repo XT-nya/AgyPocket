@@ -1,0 +1,223 @@
+.cxt-timeline {
+  --cxt-alert: color-mix(in srgb, #ee6352 65%, var(--text-main));
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  gap: calc(var(--chat-gap) + 0.45rem);
+  color: var(--text-main);
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
+  letter-spacing: var(--chat-letter-spacing);
+  overflow-wrap: anywhere;
+}
+
+.cxt-timeline > * { min-width: 0; max-width: 100%; }
+.cxt-timeline :is(button, summary) { cursor: pointer; }
+.cxt-timeline :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cxt-timeline svg { flex: none; }
+.cxt-receipt, .agy-message-time {
+  margin-top: .38rem;
+  text-align: right;
+  font-size: .7rem;
+  line-height: 1.4;
+  letter-spacing: normal;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.cxt-timeline .cxt-user {
+  align-self: flex-end;
+  max-width: min(var(--bubble-max-w), 92%);
+  margin-block: 0.3rem;
+  padding: calc(var(--bubble-pad-y) + 0.13rem) calc(var(--bubble-pad-x) + 0.18rem);
+  border-radius: 1.1rem 1.1rem 0.35rem 1.1rem;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.cxt-author, .cxt-copy, .cxt-code > div, .cxt-live, .cxt-steps summary {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  letter-spacing: normal;
+}
+.cxt-author {
+  color: var(--accent);
+  min-height: 1.75rem;
+  font-weight: 650;
+  font-size: 0.8125rem;
+}
+.cxt-copy {
+  margin-left: auto;
+  min-height: 2.15rem;
+  padding-inline: 0.55rem;
+  border-radius: 0.6rem;
+  font-weight: 450;
+  gap: 0.3rem;
+}
+.cxt-copy:is(:hover, :active) { background: var(--accent-soft); color: var(--accent); }
+.cxt-progress {
+  padding-left: 0.75rem;
+  font-size: 0.95em;
+  color: color-mix(in srgb, var(--text-muted) 60%, var(--text-main));
+  border-left: 2px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.cxt-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.7rem 0.8rem;
+  border-radius: 0.9rem;
+  background: color-mix(in srgb, var(--cxt-alert) 10%, transparent);
+}
+.cxt-error svg { color: var(--cxt-alert); margin-top: 0.15rem; }
+.cxt-error p { margin-top: 0.2rem; white-space: pre-wrap; }
+
+.cxt-prose :is(p, ul, ol, blockquote, table, .cxt-code) { margin: calc(var(--prose-p-margin) + 0.24em) 0; }
+.cxt-user .cxt-prose p { white-space: pre-wrap; }
+.cxt-prose :where(h1, h2, h3, h4, h5, h6) {
+  margin-block: 0.9em 0.4em;
+  font-weight: 650;
+  line-height: 1.4;
+}
+.cxt-prose h1 { font-size: 1.26em; }
+.cxt-prose h2 { font-size: 1.16em; }
+.cxt-prose h3 { font-size: 1.08em; }
+.cxt-prose > :first-child { margin-top: 0; }
+.cxt-prose > :last-child { margin-bottom: 0; }
+.cxt-prose ul { list-style: disc; }
+.cxt-prose ol { list-style: decimal; }
+.cxt-prose :is(ol, ul) { padding-left: 1.5em; }
+.cxt-prose li { margin-block: 0.18em; }
+.cxt-prose li::marker { color: var(--accent); }
+.cxt-prose .task-list-item { list-style: none; margin-left: -1.4em; }
+.cxt-prose input[type="checkbox"] { accent-color: var(--accent); }
+.cxt-prose blockquote { padding-left: 0.85em; color: var(--text-muted); border-left: 2px solid var(--accent); }
+.cxt-prose hr { margin-block: 1em; border-color: var(--border-glass); }
+.cxt-prose table {
+  display: block;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  font-size: 0.93em;
+  border-collapse: collapse;
+}
+.cxt-prose :is(th, td) {
+  border: 1px solid var(--border-glass);
+  padding: 0.48em 0.65em;
+  min-width: 5.5em;
+  overflow-wrap: normal;
+}
+.cxt-prose th { text-align: left; background: var(--bg-elevated); }
+.cxt-prose :not(pre) > code {
+  background: var(--bg-elevated);
+  border-radius: 0.35rem;
+  padding: 0.09em 0.3em;
+  font-size: 0.9em;
+}
+.cxt-code {
+  color-scheme: dark;
+  border: 1px solid var(--border-glass);
+  background: #0a121d;
+  color: #e4eef8;
+  border-radius: 0.85rem;
+  overflow: hidden;
+}
+.cxt-code > div { background: #162332; padding-inline: 0.85rem 0.25rem; }
+.cxt-code > div, .cxt-code .cxt-copy { color: #b0c4d7; }
+.cxt-code > div > span { font-family: ui-monospace, monospace; }
+.cxt-code pre {
+  margin: 0;
+  padding: 0.75rem 0.85rem;
+  line-height: 1.55;
+  font-size: 0.92em;
+  letter-spacing: normal;
+  overflow-x: auto;
+  tab-size: 2;
+}
+.cxt-code .hljs-comment { color: #90a2b7; }
+.cxt-prose .cxt-link {
+  display: inline;
+  color: var(--accent);
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  text-decoration-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.cxt-link svg, .cxt-placeholder svg { display: inline; margin-inline: 0.18em; vertical-align: -0.08em; }
+.cxt-placeholder { color: var(--text-muted); }
+.cxt-image { display: block; max-width: 100%; margin-block: 0.45em; }
+.cxt-image img { max-height: min(46dvh, 22rem); object-fit: contain; border-radius: 0.8rem; }
+
+.cxt-steps {
+  background-color: var(--bg-glass);
+  border: 1px solid var(--border-glass);
+  border-radius: 0.9rem;
+}
+.cxt-steps summary {
+  padding: 0.6rem 0.8rem;
+  min-height: 2.65rem;
+  list-style: none;
+  white-space: nowrap;
+  user-select: none;
+}
+.cxt-steps summary::-webkit-details-marker { display: none; }
+.cxt-steps summary svg:first-child, .cxt-steps li > svg { color: var(--accent); }
+.cxt-steps summary span:first-of-type { font-weight: 550; color: var(--text-main); }
+.cxt-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cxt-steps[open] summary svg:last-child { transform: rotate(90deg); }
+.cxt-steps ol { padding: 0 0.8rem 0.7rem; }
+.cxt-steps li { display: flex; align-items: flex-start; gap: 0.55rem; font-size: 0.92em; }
+.cxt-steps li + li { margin-top: 0.65rem; }
+.cxt-steps li > svg { margin-top: 0.15rem; }
+.cxt-steps strong { font-weight: 550; }
+.cxt-steps p { color: var(--text-muted); white-space: pre-wrap; }
+.cxt-steps .cxt-warning { color: var(--cxt-alert); }
+
+.cxt-live { min-height: 1.6rem; }
+.cxt-live span { display: flex; gap: 0.18rem; }
+.cxt-live i { width: 0.32rem; height: 0.32rem; border-radius: 50%; background-color: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .cxt-live i { animation: cxt-pulse 1.2s ease-in-out infinite; }
+  .cxt-live i:nth-child(2) { animation-delay: 120ms; }
+  .cxt-live i:nth-child(3) { animation-delay: 240ms; }
+  .cxt-steps summary svg:last-child { transition: transform 160ms ease; }
+  .cxt-spin { animation: cxt-rotate 1.2s linear infinite; }
+}
+@keyframes cxt-rotate { to { transform: rotate(360deg); } }
+@keyframes cxt-pulse {
+  0%, 60%, 100% { opacity: 0.4; }
+  30% { opacity: 1; transform: translateY(-2px); }
+}
+
+.cxt-files {
+  display: grid; gap: .55rem; min-width: 0; max-width: 32rem;
+  margin: .7rem 0 0; padding: 0; list-style: none; letter-spacing: normal;
+}
+.cxt-file {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center; gap: .65rem; padding: .7rem;
+  background: var(--cx-subtle); border: 1px solid var(--border-glass);
+  border-radius: 1rem;
+}
+.cxt-file-icon {
+  display: grid; place-items: center; width: 2.45rem; height: 2.8rem;
+  background: var(--accent-soft); color: var(--accent); border-radius: .7rem;
+}
+.cxt-file-info { display: grid; gap: .2rem; min-width: 0; }
+.cxt-file-info strong { font-size: .875rem; font-weight: 580; line-height: 1.4; overflow-wrap: anywhere; }
+.cxt-file-info small { color: var(--text-muted); font-size: .73rem; font-variant-numeric: tabular-nums; }
+.cxt-file button {
+  display: inline-flex; align-items: center; justify-content: center; gap: .28rem;
+  color: var(--accent); font-size: .8rem; font-weight: 600;
+  min-height: 44px; padding-inline: .5rem; border-radius: .85rem;
+}
+.cxt-file button:enabled:is(:hover, :active) { background: var(--accent-soft); }
+.cxt-file button:disabled { cursor: default; opacity: .62; }
+.cxt-file > span { grid-column: 1 / -1; font-size: .77rem; color: var(--cxt-alert); }
+@media (max-width: 350px) {
+  .cxt-file { gap: .45rem; padding: .6rem; }
+  .cxt-file-icon { width: 2rem; height: 2.4rem; }
+  .cxt-file button { padding-inline: .25rem; }
+}

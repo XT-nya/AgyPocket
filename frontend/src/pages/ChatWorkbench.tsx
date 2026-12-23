@@ -1,18 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDesktopSelection } from '../utils/desktopSelection';
+import { messageTime } from '../utils/messageTime';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import remarkGfm from 'remark-gfm';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowUpRight,
+  ArrowUp,
+  CheckCheck,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Clock3,
   Copy,
   Download,
   FileText,
+  GitPullRequest,
+  ListPlus,
   FolderClosed,
   FolderGit2,
   FolderOpen,
@@ -20,16 +28,19 @@ import {
   Image as ImageIcon,
   MessageSquarePlus,
   PanelLeft,
+  Pencil,
   Pin,
   RefreshCw,
   Search,
   Send,
+  SlidersHorizontal,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   api,
+  ApiError,
   isImageMediaHref,
   withMediaAuthUrl,
   type ApprovalDecision,
@@ -41,6 +52,7 @@ import {
   type PendingApproval,
   type PermissionTier,
   type ProjectItem,
+  type QueuedMessageItem,
   type SessionDetail,
   type SessionSummary,
 } from '../api/client';
@@ -67,7 +79,27 @@ import {
   removeCachedSession,
 } from '../storage/sessionCache';
 
+const PULL_BATCH_SIZE = 20;
+type SyncStage = '对齐索引' | '拉取会话' | '刷新列表' | '载入详情';
+
+function syncError(stage: SyncStage, error: unknown): string {
+  if (!(error instanceof ApiError)) {
+    return error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')
+      ? `${stage}时连接中断，请检查网络后重试`
+      : `${stage}未完成，请稍后重试`;
+  }
+  const code = error.status;
+  const reason =
+    code === 401 || code === 403 ? '请重新登录' :
+    code === 503 && (stage === '对齐索引' || stage === '拉取会话') ? '桌面索引暂不可读，请稍后重试' :
+    code === 404 && stage === '载入详情' ? '会话已变更，请刷新列表' :
+    code === 408 || code === 504 ? '连接超时，请重试' :
+    code >= 500 ? '网关暂不可用，请稍后重试' : '请求未完成，请重试';
+  return `${stage}（${code}）· ${reason}`;
+}
+
 interface ChatWorkbenchProps {
+  active?: boolean;
   permissionMode: PermissionTier;
   approvalPolicy: ApprovalPolicy;
   model: string;
@@ -222,7 +254,58 @@ function resolveDisplayLabel(families: ModelFamily[], modelId: string): string {
   return target;
 }
 
+function isSameSessionView(a: SessionDetail | null, b: SessionDetail): boolean {
+  if (!a || a.id !== b.id) return false;
+  if (
+    a.title !== b.title ||
+    a.app_status !== b.app_status ||
+    a.active_model !== b.active_model ||
+    a.model !== b.model ||
+    a.sync_fingerprint !== b.sync_fingerprint ||
+    a.messages.length !== b.messages.length
+  ) {
+    return false;
+  }
+  const lastA = a.messages[a.messages.length - 1];
+  const lastB = b.messages[b.messages.length - 1];
+  if (a.messages.some((msg, i) => msg.id !== b.messages[i].id ||
+    (msg.role === 'user' && (msg.timestamp !== b.messages[i].timestamp || msg.content !== b.messages[i].content)))) return false;
+  if (!lastA && !lastB) return true;
+  if (!lastA || !lastB) return false;
+  return (
+    lastA.id === lastB.id &&
+    lastA.role === lastB.role &&
+    lastA.status === lastB.status &&
+    lastA.content === lastB.content &&
+    lastA.thought === lastB.thought &&
+    lastA.cards.length === lastB.cards.length &&
+    (lastA.timeline?.length || 0) === (lastB.timeline?.length || 0)
+  );
+}
+
+function WelcomeOrbit() {
+  return (
+    <svg className="agy-orbit" viewBox="0 0 174 94" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <defs>
+        <pattern id="agy-stars" width="9" height="9" patternUnits="userSpaceOnUse">
+          <circle cx="3" cy="3" r=".8" fill="currentColor" stroke="none" />
+        </pattern>
+      </defs>
+      <rect x="9" y="4" width="156" height="86" rx="38" fill="url(#agy-stars)" stroke="none" opacity=".28" />
+      <g transform="rotate(-18 87 47)">
+        <ellipse cx="87" cy="47" rx="63" ry="14" opacity=".5" />
+        <circle cx="87" cy="47" r="31" fill="var(--bg-canvas)" />
+        <circle cx="87" cy="47" r="26" fill="currentColor" stroke="none" opacity=".1" />
+        <path d="M24 47a63 14 0 0 0 126 0M74 32q10-10 23-3M79 68q10 4 19-1" strokeLinecap="round" />
+        <circle cx="140" cy="54.5" r="3" fill="var(--bg-canvas)" />
+      </g>
+      <path d="M32 22h10m-5-5v10m91 43h9m-4.5-4.5v9m-101-1h5m-2.5-2.5v5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export function ChatWorkbench({
+  active = true,
   permissionMode,
   approvalPolicy,
   model,
@@ -251,8 +334,19 @@ export function ChatWorkbench({
   const [telemetry, setTelemetry] = useState<ConversationTelemetry | null>(null);
   const [wsState, setWsState] = useState<WsState>('connecting');
   const [agentStatus, setAgentStatus] = useState<'idle' | 'thinking' | 'running' | 'error' | 'aborted'>('idle');
-  const [prompt, setPrompt] = useState('');
-  const [attachScreenshot, setAttachScreenshot] = useState(false);
+  // A native board selection can change sessions while an old send is in
+  // flight. Each callback updates only the draft it was created for.
+  const draftKey = activeSession?.id || '';
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [screenshots, setScreenshots] = useState<Record<string, boolean>>({});
+  const prompt = drafts[draftKey] || '';
+  const attachScreenshot = !!screenshots[draftKey];
+  const setPrompt = (value: string | ((s: string) => string)) => setDrafts(prev => ({
+    ...prev, [draftKey]: typeof value === 'function' ? value(prev[draftKey] || '') : value,
+  }));
+  const setAttachScreenshot = (value: boolean | ((s: boolean) => boolean)) => setScreenshots(prev => ({
+    ...prev, [draftKey]: typeof value === 'function' ? value(!!prev[draftKey]) : value,
+  }));
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [syncingLocal, setSyncingLocal] = useState(false);
   const [syncSummary, setSyncSummary] = useState('');
@@ -262,13 +356,61 @@ export function ChatWorkbench({
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(loadCollapsedGroups);
   const [drawerSearch, setDrawerSearch] = useState('');
+  const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedMessageItem[]>>({});
 
   const wsRef = useRef<ManagedWebSocket | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const drawerRef = useRef<HTMLDialogElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const activeSessionIdRef = useRef<string>('');
   const activeSessionRef = useRef<SessionDetail | null>(null);
   const lightboxRefState = useRef<{ src: string; alt: string } | null>(null);
+  const syncSeqBySessionRef = useRef<Record<string, number>>({});
+  const pauseGuardRef = useRef<{ sessionId: string; until: number } | null>(null);
+  const optimisticSendRef = useRef<{ sessionId: string; until: number } | null>(null);
+  const loadReqIdRef = useRef<number>(0);
+  const selectionVersionRef = useRef(0);
+  const listReqIdRef = useRef(0);
+  const syncRef = useRef<AbortController | null>(null);
+  const openingRef = useRef(0);
+  const reconcilingSessionRef = useRef<string>('');
+
+  const isPauseGuarded = (sid: string): boolean => {
+    const guard = pauseGuardRef.current;
+    if (!guard || guard.sessionId !== sid) return false;
+    if (Date.now() > guard.until) {
+      pauseGuardRef.current = null;
+      return false;
+    }
+    return true;
+  };
+
+  const acceptSyncSeq = (sid: string, rawSeq: unknown): boolean => {
+    if (!sid || typeof rawSeq !== 'number' || !Number.isFinite(rawSeq) || rawSeq <= 0) {
+      return true;
+    }
+    const prev = syncSeqBySessionRef.current[sid] || 0;
+    if (rawSeq < prev) {
+      return false;
+    }
+    syncSeqBySessionRef.current[sid] = rawSeq;
+    return true;
+  };
+
+  const applyQueueUpdate = (sid: string, list: unknown) => {
+    if (!sid || !Array.isArray(list)) return;
+    const normalized = list as QueuedMessageItem[];
+    setQueuedBySession((prev) => {
+      const cur = prev[sid] || [];
+      if (
+        cur.length === normalized.length &&
+        cur.every((item, idx) => item.id === normalized[idx]?.id && item.content === normalized[idx]?.content)
+      ) {
+        return prev;
+      }
+      return { ...prev, [sid]: normalized };
+    });
+  };
 
   useEffect(() => {
     lightboxRefState.current = lightbox;
@@ -378,8 +520,10 @@ export function ChatWorkbench({
   });
 
   const loadSessionDetail = async (id: string, summaryHint?: SessionSummary) => {
-    const cached = await getCachedSession(id);
-    const hintRunning = Boolean(summaryHint?.running || summaryHint?.app_status === 'running');
+    const reqId = ++loadReqIdRef.current;
+    const cached = await getCachedSession(id).catch(() => null);
+    if (reqId !== loadReqIdRef.current) return;
+    const hintRunning = Boolean(summaryHint?.running || summaryHint?.app_status === 'running') && !summaryHint?.paused;
     if (cached) {
       setActiveSession(cached);
       const cachedHasStreaming = cached.messages.some((m) => m.role === 'assistant' && m.status === 'streaming');
@@ -391,14 +535,18 @@ export function ChatWorkbench({
         summaryHint.sync_fingerprint &&
         cached.sync_fingerprint === summaryHint.sync_fingerprint &&
         !hintRunning &&
+        !(summaryHint.queued_count && summaryHint.queued_count > 0) &&
         !cachedHasStreaming &&
         cachedHasTimeline
       ) {
-        setAgentStatus('idle');
+        setAgentStatus(summaryHint.paused ? 'aborted' : 'idle');
+        wsRef.current?.sendJson({ type: 'watch_session', session_id: id });
         if (cached.agy_conversation_id) {
           api
             .getSessionTelemetry(id)
-            .then((t) => setTelemetry(t.telemetry))
+            .then((t) => {
+              if (activeSessionIdRef.current === id) setTelemetry(t.telemetry);
+            })
             .catch(() => {});
         } else {
           setTelemetry(null);
@@ -407,27 +555,73 @@ export function ChatWorkbench({
       }
     }
     const res = await api.getSession(id);
-    const isSessionRunning = Boolean(res.running || res.session.app_status === 'running');
+    if (reqId !== loadReqIdRef.current) return;
+    if (!acceptSyncSeq(id, res.sync_seq)) return;
+    const guarded = isPauseGuarded(id);
+    const isSessionRunning = !guarded && !res.paused && Boolean(res.running || res.session.app_status === 'running');
     setActiveSession(res.session);
     setTelemetry(res.telemetry || null);
-    setAgentStatus(isSessionRunning ? 'running' : 'idle');
-    await putCachedSession(res.session);
-    setCachedIds((prev) => new Set(prev).add(res.session.id));
-    if (isSessionRunning) {
-      wsRef.current?.sendJson({ type: 'watch_session', session_id: res.session.id });
+    applyQueueUpdate(id, res.queued_messages);
+    setAgentStatus(isSessionRunning ? 'running' : res.paused || guarded ? 'aborted' : 'idle');
+    wsRef.current?.sendJson({ type: 'watch_session', session_id: res.session.id });
+    if (await putCachedSession(res.session).catch(() => false)) {
+      setCachedIds((prev) => new Set(prev).add(res.session.id));
+    }
+  };
+
+  useDesktopSelection('chat', ({ id }) => {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) return false;
+    const version = ++selectionVersionRef.current;
+    openingRef.current = version;
+    drawerRef.current?.close();
+    void loadSessionDetail(id, sessions.find(item => item.id === id)).catch(error => {
+      if (version === selectionVersionRef.current) onToast(syncError('载入详情', error));
+    }).finally(() => {
+      if (openingRef.current === version) openingRef.current = 0;
+    });
+    return true;
+  });
+
+  const openFromDrawer = async (session: SessionSummary) => {
+    const version = ++selectionVersionRef.current;
+    openingRef.current = version;
+    try {
+      await loadSessionDetail(session.id, session);
+      if (version === selectionVersionRef.current) drawerRef.current?.close();
+    } catch (error) {
+      if (version === selectionVersionRef.current) onToast(syncError('载入详情', error));
+    } finally {
+      if (openingRef.current === version) openingRef.current = 0;
     }
   };
 
   const reconcileActiveSession = async () => {
     const activeId = activeSessionIdRef.current;
-    if (!activeId) return;
+    if (!activeId || openingRef.current || reconcilingSessionRef.current === activeId) return;
+    reconcilingSessionRef.current = activeId;
+    const reqId = ++loadReqIdRef.current;
     try {
       const res = await api.getSession(activeId);
-      if (activeSessionIdRef.current !== activeId) return;
-      const isSessionRunning = Boolean(res.running || res.session.app_status === 'running');
-      setActiveSession(res.session);
+      if (reqId !== loadReqIdRef.current || activeSessionIdRef.current !== activeId) return;
+      if (!acceptSyncSeq(activeId, res.sync_seq)) return;
+
+      const opt = optimisticSendRef.current;
+      const inOptimisticWindow = Boolean(opt && opt.sessionId === activeId && Date.now() < opt.until);
+      const localCur = activeSessionRef.current;
+      const localHasPendingBubble = Boolean(localCur?.messages.some((m) => m.id.startsWith('local-')));
+      if (inOptimisticWindow && localHasPendingBubble && res.session.messages.length < (localCur?.messages.length || 0)) {
+        // Wait for the backend's session_synced echo rather than rolling back a freshly sent local bubble
+        return;
+      }
+
+      const guarded = isPauseGuarded(activeId);
+      const isSessionRunning = !guarded && !res.paused && Boolean(res.running || res.session.app_status === 'running');
+      applyQueueUpdate(activeId, res.queued_messages);
+      if (!guarded || !res.running) {
+        setActiveSession((prev) => (isSameSessionView(prev, res.session) ? prev : res.session));
+      }
       setTelemetry(res.telemetry || null);
-      setAgentStatus(isSessionRunning ? 'running' : 'idle');
+      setAgentStatus(isSessionRunning ? 'running' : res.paused || guarded ? 'aborted' : 'idle');
       putCachedSession(res.session).catch(() => {});
       setSessions((prev) =>
         prev.map((item) => (item.id === res.session.id ? toSummary(res.session) : item))
@@ -437,79 +631,147 @@ export function ChatWorkbench({
       }
     } catch {
       // ignore transient network errors during background/resume
+    } finally {
+      if (reconcilingSessionRef.current === activeId) {
+        reconcilingSessionRef.current = '';
+      }
     }
   };
 
-  const refreshSessions = async (selectId?: string) => {
+  const refreshSessions = async (
+    selectId?: string,
+    sync?: { selection: number; setStage: (step: SyncStage) => void }
+  ) => {
+    const selection = sync?.selection ?? ++selectionVersionRef.current;
+    const requestId = sync ? listReqIdRef.current : ++listReqIdRef.current;
+    sync?.setStage('刷新列表');
     const res = await api.listSessions();
+    if (requestId !== listReqIdRef.current) return;
     setSessions(res.sessions);
-    const targetId = selectId || activeSessionIdRef.current || res.sessions[0]?.id;
-    if (targetId) {
-      const hint = res.sessions.find((x) => x.id === targetId);
-      await loadSessionDetail(targetId, hint);
+    // A drawer click during a slow sync takes precedence, including a pending detail request.
+    if (selection !== selectionVersionRef.current || (sync && openingRef.current)) return;
+    const active = activeSessionRef.current;
+    const hint = res.sessions.find((item) => item.id === (selectId || active?.id))
+      ?? (active?.agy_conversation_id ? res.sessions.find((item) => item.agy_conversation_id === active.agy_conversation_id) : undefined)
+      ?? res.sessions[0];
+    if (!hint) {
+      ++loadReqIdRef.current;
+      setActiveSession(null);
+      setTelemetry(null);
+      setAgentStatus('idle');
+      return;
     }
+    sync?.setStage('载入详情');
+    await loadSessionDetail(hint.id, hint);
   };
 
-  const syncLocalAntigravity = async (manual = false) => {
-    if (syncingLocal) return;
+  const syncLocalAntigravity = async (manual = false, initialCache?: SessionDetail[]) => {
+    if (syncRef.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    syncRef.current = controller;
+    const selection = selectionVersionRef.current;
+    let stage: SyncStage = '对齐索引';
+    let received = 0;
+    let cacheUnavailable = false;
     setSyncingLocal(true);
+    setSyncSummary('正在对齐桌面索引…');
     try {
-      const fpMap = await getCachedFingerprintMap();
-      const alignRes = await api.alignLocalSessions(fpMap);
+      const fpMap = await getCachedFingerprintMap(initialCache).catch((): Record<string, string> => ({}));
+      if (signal.aborted) return;
+      const alignRes = await api.alignLocalSessions(fpMap, signal);
+      if (signal.aborted) return;
       const prunedIds = alignRes.pruned_session_ids || [];
       if (prunedIds.length > 0) {
         await Promise.all(prunedIds.map((id) => removeCachedSession(id).catch(() => {})));
+        if (signal.aborted) return;
+        const removed = new Set(prunedIds);
+        setSessions((prev) => prev.filter((s) => !removed.has(s.id)));
         setCachedIds((prev) => {
           const next = new Set(prev);
           for (const id of prunedIds) next.delete(id);
           return next;
         });
       }
-      const changed = alignRes.items.filter((x) => x.status !== 'up_to_date');
-
-      if (changed.length > 0) {
-        const pullRes = await api.pullLocalSessions(
-          changed.map((x) => x.conversation_id),
-          fpMap
-        );
-        await putCachedSessions(pullRes.synced_sessions);
-        setCachedIds((prev) => {
-          const next = new Set(prev);
-          for (const s of pullRes.synced_sessions) next.add(s.id);
-          return next;
+      // A matching phone fingerprint cannot restore a missing gateway cache by itself.
+      const current = activeSessionRef.current?.agy_conversation_id;
+      const changed = alignRes.items
+        .filter((item) => item.status !== 'up_to_date' || item.server_cached === false)
+        .sort((a, b) => Number(b.conversation_id === current) - Number(a.conversation_id === current) || b.updated_at - a.updated_at);
+      stage = '拉取会话';
+      for (let start = 0; start < changed.length; start += PULL_BATCH_SIZE) {
+        if (signal.aborted) return;
+        const ids = changed.slice(start, start + PULL_BATCH_SIZE).map((item) => item.conversation_id);
+        const fingerprints = Object.fromEntries(ids.filter((id) => fpMap[id]).map((id) => [id, fpMap[id]]));
+        setSyncSummary(`正在拉取会话 · 已检查 ${start}/${changed.length}，已更新 ${received}`);
+        const { synced_sessions: batch } = await api.pullLocalSessions(ids, fingerprints, signal);
+        if (signal.aborted) return;
+        received += batch.length;
+        if (!batch.length) continue;
+        // Show the available summaries even if a later batch or offline storage fails.
+        const updates = batch.map(toSummary);
+        setSessions((prev) => {
+          const merged = new Map(prev.map((item) => [item.id, item]));
+          for (const update of updates) {
+            const existing = merged.get(update.id);
+            if (!existing || existing.updated_at <= update.updated_at) {
+              merged.set(update.id, { ...existing, ...update });
+            }
+          }
+          return [...merged.values()].sort((a, b) => b.updated_at - a.updated_at);
         });
-        setSyncSummary(`已增量更新 ${pullRes.synced_sessions.length} 个桌面版会话并缓存`);
-        if (manual) onToast(`已对齐并更新 ${pullRes.synced_sessions.length} 个本地反重力会话`);
-      } else {
-        setSyncSummary(`已对齐（${alignRes.counts.total} 个桌面会话全部最新）`);
-        if (manual) onToast('全部本地会话已与手机缓存一致');
+        if (await putCachedSessions(batch).catch(() => false)) {
+          setCachedIds((prev) => new Set([...prev, ...updates.map((item) => item.id)]));
+        } else {
+          cacheUnavailable = true;
+        }
       }
-
-      await refreshSessions();
-    } catch {
-      setSyncSummary('对齐本地反重力失败');
-      if (manual) onToast('对齐本地反重力会话失败');
+      if (signal.aborted) return;
+      await refreshSessions(undefined, {
+        selection,
+        setStage(step) {
+          stage = step;
+          setSyncSummary(`正在${step}…`);
+        },
+      });
+      if (signal.aborted) return;
+      const remaining = changed.length - received;
+      const summary = (changed.length ? `已更新 ${received} 个桌面会话` : `已对齐，${alignRes.counts.total} 个桌面会话均为最新`)
+        + (remaining > 0 ? `，${remaining} 个待下次刷新` : '')
+        + (cacheUnavailable ? '，部分内容未能离线缓存' : '');
+      setSyncSummary(summary);
+      if (manual) onToast(summary);
+    } catch (error) {
+      if (signal.aborted) return;
+      const summary = (received ? `已更新 ${received} 个 · ` : '') + syncError(stage, error);
+      setSyncSummary(summary);
+      if (manual) onToast(summary);
     } finally {
-      setSyncingLocal(false);
+      if (syncRef.current === controller) {
+        syncRef.current = null;
+        setSyncingLocal(false);
+      }
     }
   };
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const cached = await getAllCachedSessions();
-      if (!cancelled && cached.length > 0) {
+      const cached = await getAllCachedSessions().catch(() => []);
+      if (!cancelled && cached.length > 0 && !selectionVersionRef.current && !syncRef.current) {
         cached.sort((a, b) => b.updated_at - a.updated_at);
         setCachedIds(new Set(cached.map((c) => c.id)));
-        setSessions(cached.map(toSummary));
+        setSessions((prev) => prev.length ? prev : cached.map(toSummary));
         setActiveSession(cached[0]);
       }
       if (!cancelled) {
-        await syncLocalAntigravity(false);
+        await syncLocalAntigravity(false, cached);
       }
     })();
     return () => {
       cancelled = true;
+      syncRef.current?.abort();
+      syncRef.current = null;
     };
   }, []);
 
@@ -540,6 +802,11 @@ export function ChatWorkbench({
       onState: (nextState) => {
         setWsState(nextState);
         if (nextState === 'open') {
+          // The gateway numbers events in memory. After a desktop restart
+          // the new stream may start at 1 even for an existing conversation.
+          syncSeqBySessionRef.current = {};
+          if (reconcilingSessionRef.current && !openingRef.current) loadReqIdRef.current++;
+          reconcilingSessionRef.current = '';
           ws.sendJson({ type: 'hello' });
           if (activeSessionIdRef.current) {
             ws.sendJson({ type: 'watch_session', session_id: activeSessionIdRef.current });
@@ -554,6 +821,14 @@ export function ChatWorkbench({
       onJson: (ev) => {
         const type = String(ev.type || '');
 
+        if (type === 'queue_updated') {
+          const qsid = String(ev.session_id || '');
+          if (qsid && acceptSyncSeq(qsid, ev.sync_seq)) {
+            applyQueueUpdate(qsid, ev.queue);
+          }
+          return;
+        }
+
         if (type === 'session_snapshot') {
           const snapList = (ev.sessions as SessionSummary[]) || [];
           if (snapList.length > 0) {
@@ -561,18 +836,28 @@ export function ChatWorkbench({
             const curId = activeSessionIdRef.current;
             const curSnap = curId ? snapList.find((s) => s.id === curId) : undefined;
             if (curSnap) {
-              const snapRunning = Boolean(curSnap.running || curSnap.app_status === 'running');
-              setAgentStatus(snapRunning ? 'running' : 'idle');
+              if (!acceptSyncSeq(curId, curSnap.sync_seq)) {
+                return;
+              }
+              const guarded = isPauseGuarded(curId);
+              const snapRunning = !guarded && !curSnap.paused && Boolean(curSnap.running || curSnap.app_status === 'running');
+              if (!guarded || !curSnap.running) {
+                setAgentStatus(snapRunning ? 'running' : curSnap.paused || guarded ? 'aborted' : 'idle');
+              }
               const localCur = activeSessionRef.current;
+              const opt = optimisticSendRef.current;
+              const inOptimistic = Boolean(opt && opt.sessionId === curId && Date.now() < opt.until);
               const localStreaming = Boolean(
                 localCur?.messages.some((m) => m.role === 'assistant' && m.status === 'streaming')
               );
               const fpChanged =
                 Boolean(curSnap.sync_fingerprint) &&
                 localCur?.sync_fingerprint !== curSnap.sync_fingerprint;
-              const countChanged =
-                localCur != null && curSnap.message_count !== localCur.messages.length;
-              if ((!snapRunning && localStreaming) || fpChanged || countChanged) {
+              const countGrew =
+                localCur != null && curSnap.message_count > localCur.messages.length;
+              const countDiverged =
+                !inOptimistic && localCur != null && curSnap.message_count !== localCur.messages.length;
+              if ((!snapRunning && localStreaming) || fpChanged || countGrew || countDiverged) {
                 reconcileActiveSession();
               }
             }
@@ -612,10 +897,24 @@ export function ChatWorkbench({
         if (type === 'session_synced') {
           const synced = ev.session as SessionDetail | undefined;
           const appStatus = String(ev.app_status || synced?.app_status || 'idle');
-          const isSyncedRunning =
-            typeof ev.running === 'boolean' ? ev.running : appStatus === 'running';
+          const isPausedEv = Boolean(ev.paused);
+          const rawRunning = typeof ev.running === 'boolean' ? ev.running : appStatus === 'running';
           const tel = (ev.telemetry as ConversationTelemetry | null | undefined) || null;
           if (!synced) return;
+
+          if (!acceptSyncSeq(synced.id, ev.sync_seq)) {
+            return;
+          }
+          if (Array.isArray(ev.queued_messages)) {
+            applyQueueUpdate(synced.id, ev.queued_messages);
+          }
+
+          const guarded = isPauseGuarded(synced.id);
+          if (guarded && rawRunning) {
+            // Drop stale running broadcast while pause guard is active
+            return;
+          }
+          const isSyncedRunning = !guarded && !isPausedEv && rawRunning;
 
           putCachedSession(synced).catch(() => {});
           setCachedIds((prev) => new Set(prev).add(synced.id));
@@ -632,9 +931,9 @@ export function ChatWorkbench({
           });
 
           if (synced.id === activeSessionIdRef.current) {
-            setActiveSession(synced);
+            setActiveSession((prev) => (isSameSessionView(prev, synced) ? prev : synced));
             if (tel) setTelemetry(tel);
-            setAgentStatus(isSyncedRunning ? 'running' : 'idle');
+            setAgentStatus(isSyncedRunning ? 'running' : isPausedEv || guarded ? 'aborted' : 'idle');
           }
           return;
         }
@@ -643,10 +942,15 @@ export function ChatWorkbench({
         const mid = String(ev.message_id || '');
         if (!sid || sid !== activeSessionIdRef.current) return;
 
+        if (!acceptSyncSeq(sid, ev.sync_seq)) return;
+
         if (type === 'run_start') {
+          if (isPauseGuarded(sid)) return;
+          applyQueueUpdate(sid, ev.queued_messages);
+          const user = ev.user_message as ChatMessage | undefined;
           setAgentStatus('running');
           setActiveSession((prev) => {
-            if (!prev) return prev;
+            if (!prev || prev.id !== sid) return prev;
             const exists = prev.messages.some((m) => m.id === mid);
             if (exists) return prev;
             const nextMsg: ChatMessage = {
@@ -658,7 +962,12 @@ export function ChatWorkbench({
               timestamp: Date.now() / 1000,
               status: 'streaming',
             };
-            return { ...prev, messages: [...prev.messages, nextMsg] };
+            const messages = [...prev.messages];
+            if (user?.role === 'user' && !messages.some(m => m.id === user.id)) {
+              if (messages.at(-1)?.id.startsWith('local-')) messages.pop();
+              messages.push(user);
+            }
+            return { ...prev, messages: [...messages, nextMsg] };
           });
         } else if (type === 'card_emit') {
           const card = ev.card as ChatMessage['cards'][number];
@@ -678,26 +987,33 @@ export function ChatWorkbench({
             };
           });
         } else if (type === 'run_error') {
-          setAgentStatus('error');
           const msg = String(ev.message || '执行失败');
+          onToast(`发送失败：${msg}`);
           setActiveSession((prev) =>
             prev
               ? {
                   ...prev,
                   messages: prev.messages.map((m) =>
-                    m.id === mid ? { ...m, content: m.content || `执行出错：${msg}`, status: 'error' } : m
+                    m.id === ev.failed_user_id ? { ...m, status: 'error' } :
+                      m.id === mid ? { ...m, content: m.content || `执行出错：${msg}`, status: 'error' } : m
                   ),
                 }
               : prev
           );
         } else if (type === 'run_done') {
           const finalSt = String(ev.status || 'done') as ChatMessage['status'];
-          setAgentStatus(finalSt === 'error' ? 'error' : finalSt === 'aborted' ? 'aborted' : 'idle');
+          const nextAgentStatus =
+            finalSt === 'error' ? 'error' : finalSt === 'aborted' || Boolean(ev.paused) ? 'aborted' : 'idle';
+          setAgentStatus(nextAgentStatus);
           setActiveSession((prev) => {
             if (!prev) return prev;
             const nextSession: SessionDetail = {
               ...prev,
-              messages: prev.messages.map((m) => (m.id === mid ? { ...m, status: finalSt } : m)),
+              app_status: finalSt === 'error' ? 'error' : 'idle',
+              messages: prev.messages.map((m) =>
+                m.id === ev.failed_user_id ? { ...m, status: 'error' } :
+                  m.id === mid || m.status === 'streaming' ? { ...m, status: finalSt } : m
+              ),
             };
             putCachedSession(nextSession).catch(() => {});
             return nextSession;
@@ -747,14 +1063,20 @@ export function ChatWorkbench({
     return match?.name || '';
   }, [projects, activeSession?.project_id, boundProjectId]);
 
+  const canAppend = Boolean(bridgeStatus?.sidecar_running && bridgeStatus.supports_as_user && activeSession?.agy_conversation_id);
   const handleSend = () => {
     const trimmed = prompt.trim();
-    if (!trimmed || !activeSession || agentStatus === 'running' || agentStatus === 'thinking') return;
+    if (!trimmed || !activeSession) return;
+    const live = agentStatus === 'running' || agentStatus === 'thinking';
+    if (live && !canAppend) return handleQueuePrompt();
+    pauseGuardRef.current = null;
+    optimisticSendRef.current = { sessionId: activeSession.id, until: Date.now() + 3500 };
     const modelForDispatch = activeSession.agy_conversation_id
       ? activeSession.model || ''
       : activeSession.model || model;
     const sent = wsRef.current?.sendJson({
       type: 'send_prompt',
+      inject_live: live,
       session_id: activeSession.id,
       prompt: trimmed,
       model: modelForDispatch,
@@ -781,11 +1103,140 @@ export function ChatWorkbench({
     setShowJumpBottom(false);
   };
 
+  const handleQueuePrompt = () => {
+    const trimmed = prompt.trim();
+    if (!trimmed || !activeSession) return;
+    const sid = activeSession.id;
+    const modelForDispatch = activeSession.agy_conversation_id
+      ? activeSession.model || ''
+      : activeSession.model || model;
+    const projId = activeSession.project_id || boundProjectId;
+    const withShot = attachScreenshot;
+    const queueId = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const optimisticItem: QueuedMessageItem = {
+      id: queueId,
+      content: trimmed,
+      model: modelForDispatch,
+      project_id: projId,
+      has_screenshot: withShot,
+      created_at: Date.now() / 1000,
+    };
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [sid]: [...(prev[sid] || []), optimisticItem],
+    }));
+    setPrompt('');
+    setAttachScreenshot(false);
+
+    const sent = wsRef.current?.sendJson({
+      type: 'queue_message',
+      session_id: sid,
+      queue_id: queueId,
+      prompt: trimmed,
+      model: modelForDispatch,
+      project_id: projId,
+      attach_screenshot: withShot,
+    });
+    if (!sent) {
+      api
+        .queueSessionMessage(sid, {
+          queue_id: queueId,
+          prompt: trimmed,
+          model: modelForDispatch,
+          project_id: projId,
+          attach_screenshot: withShot,
+        })
+        .then((res) => {
+          if (acceptSyncSeq(sid, res.sync_seq)) applyQueueUpdate(sid, res.queue);
+        })
+        .catch(() => {
+          setQueuedBySession((prev) => ({
+            ...prev,
+            [sid]: (prev[sid] || []).filter((x) => x.id !== queueId),
+          }));
+          setPrompt(trimmed);
+          onToast('加入待发送失败，请重试');
+        });
+    }
+  };
+
+  const handleSendQueuedNow = (item: QueuedMessageItem) => {
+    if (!activeSession) return;
+    const sid = activeSession.id;
+    pauseGuardRef.current = null;
+    optimisticSendRef.current = { sessionId: sid, until: Date.now() + 3500 };
+
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [sid]: (prev[sid] || []).filter((q) => q.id !== item.id),
+    }));
+
+    // Only insert the message after the server wins the race with auto-flush.
+    // Both paths publish the same user bubble via run_start/session_synced.
+    setShowJumpBottom(false);
+
+    const sent = wsRef.current?.sendJson({
+      type: 'send_queued_now',
+      session_id: sid,
+      queue_id: item.id,
+    });
+    if (!sent) {
+      api
+        .sendQueuedNow(sid, item.id)
+        .then((res) => { if (acceptSyncSeq(sid, res.sync_seq)) applyQueueUpdate(sid, res.queue); })
+        .catch(() => { void reconcileActiveSession(); onToast('未确认发送，正在同步队列'); });
+    }
+  };
+
+  const handleCancelQueued = (item: QueuedMessageItem) => {
+    if (!activeSession) return;
+    const sid = activeSession.id;
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [sid]: (prev[sid] || []).filter((q) => q.id !== item.id),
+    }));
+    const sent = wsRef.current?.sendJson({
+      type: 'cancel_queued',
+      session_id: sid,
+      queue_id: item.id,
+    });
+    if (!sent) {
+      api.cancelQueuedMessage(sid, item.id).then(res => {
+        if (acceptSyncSeq(sid, res.sync_seq)) applyQueueUpdate(sid, res.queue);
+      }).catch(() => void reconcileActiveSession());
+    }
+  };
+
+  const handleEditQueued = (item: QueuedMessageItem) => {
+    handleCancelQueued(item);
+    setPrompt((prev) => (prev.trim() ? `${item.content}\n${prev}` : item.content));
+    window.setTimeout(() => textareaRef.current?.focus(), 20);
+  };
+
   const handleAbort = () => {
     if (!activeSession) return;
-    wsRef.current?.sendJson({ type: 'abort', session_id: activeSession.id });
-    setAgentStatus('idle');
-    onToast('已停止手机端监听（如需强行中断桌面生成，请去 Tab 2 点 Esc 急停）');
+    const sid = activeSession.id;
+    pauseGuardRef.current = { sessionId: sid, until: Date.now() + 5000 };
+    setAgentStatus('aborted');
+    setActiveSession((prev) => {
+      if (!prev || prev.id !== sid) return prev;
+      return {
+        ...prev,
+        app_status: 'idle',
+        messages: prev.messages.map((m) => (m.status === 'streaming' ? { ...m, status: 'aborted' } : m)),
+      };
+    });
+    const sent = wsRef.current?.sendJson({ type: 'abort', session_id: sid });
+    if (!sent) {
+      api
+        .pauseSession(sid)
+        .then((res) => {
+          if (acceptSyncSeq(sid, res.sync_seq)) applyQueueUpdate(sid, res.queued_messages);
+        })
+        .catch(() => {});
+    }
+    onToast('已发送暂停指令');
   };
 
   const handleCreateSession = async (project?: ProjectItem) => {
@@ -970,17 +1421,20 @@ export function ChatWorkbench({
 
   const CapsuleSlot = useMemo(() => frontendPluginRegistry.getCapsuleComponent(), []);
   const isBusy = agentStatus === 'thinking' || agentStatus === 'running';
+  const hasDraft = Boolean(prompt.trim());
+  const activeQueue = activeSession ? queuedBySession[activeSession.id] || [] : [];
   const isExistingConv = Boolean(activeSession?.agy_conversation_id);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
-      <PrismHorizonCanvas status={agentStatus} awaitingApproval={pendingApprovals.length > 0} />
+      {active && <PrismHorizonCanvas status={agentStatus} awaitingApproval={pendingApprovals.length > 0} />}
 
       {/* Compact Session Strip */}
-      <div className="relative z-10 px-3 py-1.5 flex items-center justify-between gap-2 border-b border-white/10 text-xs">
+      <div className="agy-session-strip relative z-10 px-3 py-1.5 flex items-center justify-between gap-2 text-xs">
         <button
           type="button"
           onClick={() => drawerRef.current?.showModal()}
+          aria-label={`打开会话列表，当前为${activeSession?.title || '主工作台'}`}
           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl glass-panel hover:bg-white/10 min-w-0 max-w-[65%]"
         >
           <PanelLeft className="w-3.5 h-3.5 text-sky-400 shrink-0" />
@@ -993,10 +1447,12 @@ export function ChatWorkbench({
         </button>
 
         <div className="flex items-center gap-2 shrink-0">
-          <span className="hidden md:inline-flex items-center gap-1 opacity-65 max-w-[180px] truncate">
-            <FolderGit2 className="w-3.5 h-3.5" />
-            <span className="truncate">{activeSession?.workspace_dir || ''}</span>
-          </span>
+          {activeSession?.workspace_dir && (
+            <span className="hidden md:inline-flex items-center gap-1 opacity-65 max-w-[180px] truncate">
+              <FolderGit2 className="w-3.5 h-3.5" />
+              <span className="truncate">{activeSession.workspace_dir}</span>
+            </span>
+          )}
           <span
             className={`w-2 h-2 rounded-full ${wsState === 'open' ? 'bg-emerald-400' : 'bg-amber-400'}`}
             title={wsState === 'open' ? '实时通道已连接' : '重连中'}
@@ -1018,9 +1474,9 @@ export function ChatWorkbench({
         <div className="relative z-10 mx-3 mt-2 rounded-2xl bg-amber-500/15 border border-amber-400/35 px-3 py-2 text-xs flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
-            <span className="truncate">
+            <span className="leading-relaxed [overflow-wrap:anywhere]">
               {bridgeStatus.needs_app_restart
-                ? '官方联动插件已启用，请重启一次电脑端 Antigravity 桌面版以激活发消息与审批联动'
+                ? '联动插件已启用。请重启电脑上的 Antigravity，启用消息同步和审批。'
                 : bridgeStatus.detail || '桌面版联动 Sidecar 尚未启动'}
             </span>
           </div>
@@ -1069,22 +1525,30 @@ export function ChatWorkbench({
         className="relative z-10 flex-1 min-h-0 overflow-y-auto obsidian-scroll chat-stream"
       >
         {(!activeSession || activeSession.messages.length === 0) && (
-          <div className="max-w-lg mx-auto my-8 glass-panel prism-border rounded-3xl p-5 space-y-3 text-center">
-            <div className="text-base font-semibold">桌面版 Antigravity 口袋联动已就绪</div>
-            <p className="text-xs opacity-75 leading-relaxed">
-              新发送的指令将直接同步进电脑桌面版 Antigravity 窗口，点击底部胶囊的{' '}
-              <span className="text-sky-300 font-medium">{effectiveModelLabel}</span>{' '}
-              即可自由点选账号真实模型与思考强度滑条。
-            </p>
-            <div className="flex flex-wrap justify-center gap-2 pt-1 text-xs">
-              {['检查当前项目最近改动并汇报', '运行项目测试确认状态', '/plan 设计一个新功能'].map((sample) => (
+          <div className="agy-welcome">
+            <WelcomeOrbit />
+            <h2>Antigravity</h2>
+            <button type="button" className="agy-welcome-model" onClick={() => onSetModelPickerOpen(true)}>
+              <SlidersHorizontal size={14} />
+              <span className="truncate">{effectiveModelLabel || '选择模型与思考强度'}</span>
+            </button>
+            <div className="agy-suggestions">
+              {[
+                { icon: GitPullRequest, sample: '检查当前项目最近改动并汇报' },
+                { icon: CheckCheck, sample: '运行项目测试确认状态' },
+                { icon: Pencil, sample: '/plan 设计一个新功能' },
+              ].map(({ icon: Icon, sample }) => (
                 <button
                   key={sample}
                   type="button"
-                  onClick={() => setPrompt(sample)}
-                  className="px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition"
+                  onClick={() => {
+                    setPrompt(sample);
+                    textareaRef.current?.focus();
+                  }}
                 >
-                  {sample}
+                  <Icon size={16} />
+                  <span>{sample}</span>
+                  <ArrowUpRight size={15} />
                 </button>
               ))}
             </div>
@@ -1099,6 +1563,11 @@ export function ChatWorkbench({
                   <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
                     {msg.content}
                   </ReactMarkdown>
+                  {msg.timestamp > 0 && <div className="agy-message-time">
+                    {messageTime(msg.timestamp)}
+                    {msg.status === 'error' ? ' 发送失败' :
+                      /^(local-|phone-)/.test(msg.id) ? ' 待桌面确认' : ''}
+                  </div>}
                 </div>
               </div>
             );
@@ -1213,8 +1682,8 @@ export function ChatWorkbench({
       )}
 
       {/* Sticky Bottom Composer + Capsule Slot + Pixel Pets */}
-      <div className="relative z-20 px-3 pt-1.5 pb-[calc(0.65rem+env(safe-area-inset-bottom))] space-y-2 glass-panel">
-        <PixelPets busy={isBusy} awaitingApproval={pendingApprovals.length > 0} />
+      <div className="agy-composer relative z-20 px-3 pt-1.5 pb-[calc(0.65rem+env(safe-area-inset-bottom))] space-y-2 glass-panel">
+        {active && <PixelPets busy={isBusy} awaitingApproval={pendingApprovals.length > 0} />}
         <div
           className="prism-rainbow-rail -mx-3 -mt-1.5 mb-1.5"
           data-busy={isBusy ? 'true' : 'false'}
@@ -1245,40 +1714,124 @@ export function ChatWorkbench({
           />
         )}
 
-        <div className="flex items-end gap-2">
+        {activeQueue.length > 0 && (
+          <div className="rounded-2xl bg-sky-500/[0.08] border border-sky-400/25 px-2.5 py-2 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-sky-200/85">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <Clock3 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>待发送 ({activeQueue.length})</span>
+              </span>
+              <span className="opacity-70 truncate">
+                {isBusy ? '点「发送」立即发给当前任务，不中断进程' : '点击发送或编辑'}
+              </span>
+            </div>
+            <div className="space-y-1 max-h-32 overflow-y-auto obsidian-scroll">
+              {activeQueue.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-center gap-2 rounded-xl bg-black/30 border border-white/10 px-2.5 py-1.5 text-xs"
+                >
+                  <div className="flex-1 min-w-0">
+                    <div className="line-clamp-2 text-slate-100/95 break-words leading-snug">
+                      {item.content}
+                    </div>
+                    {item.has_screenshot && (
+                      <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 text-[10px]">
+                        附带截图
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleSendQueuedNow(item)}
+                      className="inline-flex items-center gap-1 px-2.5 min-h-[30px] rounded-lg bg-gradient-to-br from-sky-500 to-indigo-500 text-white font-medium text-[11px] active:scale-95 transition shadow-sm shadow-sky-500/20"
+                      title={isBusy ? '立即发送给正在运行的任务（不中断进程）' : '立即发送'}
+                    >
+                      <Send className="w-3 h-3" />
+                      <span>发送</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleEditQueued(item)}
+                      className="w-7 h-[30px] rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 flex items-center justify-center active:scale-95 transition"
+                      aria-label="放回输入框编辑"
+                      title="编辑"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCancelQueued(item)}
+                      className="w-7 h-[30px] rounded-lg bg-white/5 hover:bg-rose-500/25 text-slate-300 hover:text-rose-200 flex items-center justify-center active:scale-95 transition"
+                      aria-label="删除待发送"
+                      title="删除"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="agy-compose-row flex items-end gap-2">
           <textarea
+            ref={textareaRef}
+            aria-label="给 Antigravity 的指令"
             rows={1}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && window.innerWidth >= 768) {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && !e.shiftKey && window.innerWidth >= 768) {
                 e.preventDefault();
                 handleSend();
               }
             }}
-            placeholder="输入指令同步发送到远程桌面版 Antigravity..."
+            placeholder={
+              isBusy
+                ? (canAppend ? '追加到当前任务…' : '输入消息，点箭头加入队列')
+                : '给 Antigravity 发送指令'
+            }
             className="flex-1 min-h-[46px] max-h-36 rounded-2xl bg-black/25 border border-white/15 px-3.5 py-2.5 text-sm resize-none focus:outline-none focus:border-sky-400 obsidian-scroll"
           />
-          {isBusy ? (
+          {isBusy && !hasDraft ? (
             <button
               type="button"
               onClick={handleAbort}
               className="w-12 h-[46px] shrink-0 rounded-2xl bg-rose-500/30 border border-rose-400/50 text-rose-100 flex items-center justify-center active:scale-95 transition"
-              aria-label="停止监听"
+              aria-label="暂停当前任务"
+              title="暂停当前任务"
             >
               <Square className="w-4 h-4 fill-current" />
             </button>
-          ) : (
+          ) : isBusy && hasDraft && !canAppend ? (
+            <button
+              type="button"
+              onClick={handleQueuePrompt}
+              className="w-12 h-[46px] shrink-0 rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-500 border border-sky-300/40 text-white flex items-center justify-center active:scale-95 transition shadow-md shadow-sky-500/25"
+              aria-label="加入待发送"
+              title="加入待发送队列（随后可在待发送条上点「发送」立即插队）"
+            >
+              <ArrowUp className="w-5 h-5" />
+            </button>
+          ) : (<>
+            {isBusy && canAppend && <button type="button" onClick={handleQueuePrompt}
+              className="agy-queue-extra" aria-label="加入待发送" title="当前任务结束后发送">
+              <ListPlus size={18} />排队
+            </button>}
             <button
               type="button"
               onClick={handleSend}
-              disabled={!prompt.trim()}
+              disabled={!hasDraft}
               className="w-12 h-[46px] shrink-0 rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-500 text-white flex items-center justify-center disabled:opacity-40 active:scale-95 transition shadow-md shadow-sky-500/20"
-              aria-label="发送指令"
+              aria-label={isBusy ? '追加到当前任务' : '发送指令'}
+              title={isBusy ? '追加到当前任务' : '发送指令'}
             >
-              <Send className="w-4 h-4" />
+              <ArrowUp className="w-5 h-5" />
             </button>
-          )}
+          </>)}
         </div>
       </div>
 
@@ -1394,7 +1947,7 @@ export function ChatWorkbench({
           {syncSummary && (
             <div className="rounded-xl bg-white/5 border border-white/10 px-2.5 py-1.5 text-[11px] opacity-80 flex items-center gap-1.5">
               <HardDriveDownload className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span className="truncate">{syncSummary}</span>
+              <span role="status" className="min-w-0 break-words">{syncSummary}</span>
             </div>
           )}
 
@@ -1505,10 +2058,7 @@ export function ChatWorkbench({
                             >
                               <button
                                 type="button"
-                                onClick={async () => {
-                                  await loadSessionDetail(s.id, s);
-                                  drawerRef.current?.close();
-                                }}
+                                onClick={() => openFromDrawer(s)}
                                 className="flex-1 min-w-0 text-left space-y-1"
                               >
                                 <div className="font-medium truncate text-[13px]">{s.title}</div>
@@ -1598,10 +2148,7 @@ export function ChatWorkbench({
                           >
                             <button
                               type="button"
-                              onClick={async () => {
-                                await loadSessionDetail(s.id, s);
-                                drawerRef.current?.close();
-                              }}
+                              onClick={() => openFromDrawer(s)}
                               className="flex-1 min-w-0 text-left space-y-1"
                             >
                               <div className="font-medium truncate text-[13px]">{s.title}</div>

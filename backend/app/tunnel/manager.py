@@ -186,7 +186,7 @@ class TunnelManager:
             return self.get_status()
 
         metrics_addr = f"127.0.0.1:{_pick_free_metrics_port()}"
-        logfile_path = PROJECT_ROOT / "cloudflared.log"
+        logfile_path = None if os.environ.get("AGYPOCKET_DESKTOP") == "1" else PROJECT_ROOT / "cloudflared.log"
         self._mode, cmd = _build_tunnel_command(
             binary,
             settings,
@@ -316,6 +316,8 @@ class TunnelManager:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )

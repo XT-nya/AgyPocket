@@ -78,7 +78,7 @@ export function PrismHorizonCanvas({ status, awaitingApproval = false }: PrismHo
       const w = canvas.width;
       const h = canvas.height;
       const diag = Math.hypot(w, h);
-      const dark = document.documentElement.dataset.theme !== 'light';
+      const dark = document.documentElement.dataset.appearance !== 'light';
 
       const dt = Math.min(0.1, Math.max(0, (nowMs - lastTick) / 1000));
       lastTick = nowMs;

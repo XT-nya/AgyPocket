@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, Eye, EyeOff, KeyRound, Lock, QrCode, ShieldCheck, Smartphone } from 'lucide-react';
+import { ArrowRight, BookOpen, Eye, EyeOff, KeyRound, LoaderCircle, Monitor, QrCode, Smartphone } from 'lucide-react';
 import { api, ApiError, type AuthStatus } from '../api/client';
 
 interface LockScreenProps {
@@ -8,7 +8,40 @@ interface LockScreenProps {
   onOpenManual: () => void;
 }
 
+export function PocketMark() {
+  return (
+    <svg className="pocket-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+      <path d="M16.36 4.6a1.8 1.8 0 0 1 3.28 0L32.9 30a1.45 1.45 0 0 1-1.98 1.89L18 25.5 5.08 31.89A1.45 1.45 0 0 1 3.1 30Z" fill="currentColor" />
+      <path d="M18 3.55q1.15 0 1.64 1.05L32.9 30a1.45 1.45 0 0 1-1.98 1.89L18 25.5z" fill="#071d2c" opacity=".23" />
+      <circle cx="18" cy="18.5" r="3.5" fill="var(--bg-canvas)" />
+    </svg>
+  );
+}
+
+function PocketOrbit() {
+  return (
+    <div className="pocket-orbit" aria-hidden="true">
+      <svg viewBox="0 0 320 120" fill="none" stroke="currentColor" strokeWidth="1">
+        <g transform="rotate(-13 160 60)">
+          <ellipse cx="160" cy="60" rx="128" ry="42" opacity=".24" strokeDasharray="2 4" />
+          <ellipse cx="160" cy="60" rx="105" ry="33" opacity=".38" />
+          <ellipse cx="160" cy="60" rx="81" ry="24" opacity=".17" />
+          <path d="M91 35A105 33 0 0 1 160 27M265 60a105 33 0 0 1-34 24" opacity=".72" />
+          <circle cx="91" cy="35" r="3" fill="currentColor" />
+          <circle cx="265" cy="60" r="4" fill="var(--bg-canvas)" strokeWidth="2" />
+        </g>
+        <path d="M59 41h8m-4-4v8m176 35h8m-4-4v8m-41-62h4m-2-2v4" opacity=".7" />
+      </svg>
+      <PocketMark />
+    </div>
+  );
+}
+
 export function LockScreen({ status, onUnlocked, onOpenManual }: LockScreenProps) {
+  const native = (window as Window & {
+    AgyPocketNative?: { isNativeApp?: () => boolean; openQrScanner?: () => void };
+  }).AgyPocketNative;
+  const needsLocalSetup = status.needs_setup && !status.is_loopback;
   const [passphrase, setPassphrase] = useState('');
   const [confirmPassphrase, setConfirmPassphrase] = useState('');
   const [totpCode, setTotpCode] = useState('');
@@ -32,7 +65,7 @@ export function LockScreen({ status, onUnlocked, onOpenManual }: LockScreenProps
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (lockSeconds > 0 || loading) return;
+    if (lockSeconds > 0 || loading || needsLocalSetup) return;
     setError('');
 
     if (status.needs_setup) {
@@ -80,145 +113,111 @@ export function LockScreen({ status, onUnlocked, onOpenManual }: LockScreenProps
   };
 
   return (
-    <div className="min-h-[100dvh] obsidian-bg flex flex-col items-center justify-center p-5">
-      <div className="w-full max-w-sm glass-elevated prism-border rounded-3xl p-6 space-y-6 shadow-2xl">
-        <div className="flex flex-col items-center text-center space-y-2">
-          <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-sky-500/30 to-violet-500/30 border border-white/15 flex items-center justify-center">
-            {status.needs_setup ? <KeyRound className="w-7 h-7 text-sky-300" /> : <Lock className="w-7 h-7 text-sky-300" />}
-          </div>
-          <h1 className="text-xl font-bold tracking-tight">AgyPocket</h1>
-          <p className="text-xs opacity-70">
-            {status.needs_setup
-              ? status.is_loopback
-                ? '首次在本机启动，请设置访问口令'
-                : '请先在远程电脑端完成口令初始化'
-              : `${status.device_name ? `${status.device_name} · ` : ''}反重力远程终端 · 安全验证`}
+    <main className="pocket-login obsidian-scroll">
+      <div className="pocket-login-body">
+        <header>
+          <PocketOrbit />
+          <h1>AgyPocket</h1>
+          <p>
+            {status.needs_setup ? (
+              needsLocalSetup ? '请先在电脑上设置访问口令' : '首次连接，为工作台设置访问口令'
+            ) : (
+              <><Monitor size={15} /> {status.device_name || '远程工作台'}</>
+            )}
           </p>
-        </div>
+        </header>
 
-        {status.needs_setup && !status.is_loopback ? (
-          <div className="rounded-2xl bg-amber-500/10 border border-amber-400/30 p-4 text-xs leading-relaxed text-amber-200">
-            出于安全策略，首次访问口令只能在电脑本机终端或本机浏览器中初始化。请在电脑端运行{' '}
-            <code className="font-mono">启动反重力远程终端.bat</code> 完成设置后刷新此页。
+        {needsLocalSetup ? (
+          <div className="pocket-login-notice">
+            在电脑上运行 <code>start.bat</code>，通过本机浏览器设置口令，再回到这里刷新页面。
+            <button type="button" className="pocket-action" onClick={onUnlocked}>刷新状态</button>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <label htmlFor="agy-passphrase" className="text-xs font-medium opacity-80 block">
-                {status.needs_setup ? '设置高强度访问口令（至少 6 位）' : '访问口令'}
-              </label>
-              <div className="relative">
+          <form onSubmit={handleSubmit}>
+            <div>
+              <label htmlFor="agy-passphrase">访问口令</label>
+              <div className="pocket-pass">
+                <KeyRound size={17} />
                 <input
                   id="agy-passphrase"
                   type={showPass ? 'text' : 'password'}
                   autoComplete={status.needs_setup ? 'new-password' : 'current-password'}
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder="输入访问口令..."
-                  className="w-full min-h-[46px] rounded-xl bg-black/30 border border-white/15 px-3.5 pr-11 text-sm focus:outline-none focus:border-sky-400"
+                  placeholder={status.needs_setup ? '至少 6 个字符' : '输入电脑端设置的口令'}
                   required
                 />
                 <button
                   type="button"
                   onClick={() => setShowPass((v) => !v)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center rounded-lg opacity-70 hover:opacity-100"
                   aria-label={showPass ? '隐藏口令' : '显示口令'}
                 >
-                  {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  {showPass ? <EyeOff size={18} /> : <Eye size={18} />}
                 </button>
               </div>
             </div>
 
             {status.needs_setup && (
-              <div className="space-y-1.5">
-                <label htmlFor="agy-passphrase-confirm" className="text-xs font-medium opacity-80 block">
-                  确认访问口令
-                </label>
+              <div>
+                <label htmlFor="agy-passphrase-confirm">确认访问口令</label>
                 <input
                   id="agy-passphrase-confirm"
                   type={showPass ? 'text' : 'password'}
                   autoComplete="new-password"
                   value={confirmPassphrase}
                   onChange={(e) => setConfirmPassphrase(e.target.value)}
-                  placeholder="再次输入口令..."
-                  className="w-full min-h-[46px] rounded-xl bg-black/30 border border-white/15 px-3.5 text-sm focus:outline-none focus:border-sky-400"
+                  placeholder="再次输入口令"
                   required
                 />
               </div>
             )}
 
             {!status.needs_setup && needsTotp && (
-              <div className="space-y-1.5">
-                <label htmlFor="agy-totp" className="text-xs font-medium opacity-80 flex items-center gap-1.5">
-                  <Smartphone className="w-3.5 h-3.5 text-sky-400" />
-                  <span>6 位动态验证码 (TOTP)</span>
-                </label>
+              <div>
+                <label htmlFor="agy-totp"><Smartphone size={15} />6 位动态验证码（TOTP）</label>
                 <input
                   id="agy-totp"
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
                   maxLength={6}
+                  pattern="[0-9]{6}"
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   placeholder="000000"
-                  className="w-full min-h-[46px] rounded-xl bg-black/30 border border-white/15 px-3.5 text-center font-mono text-lg tracking-[0.35em] focus:outline-none focus:border-sky-400"
+                  required
                 />
               </div>
             )}
 
             {error && (
-              <div className="rounded-xl bg-rose-500/15 border border-rose-400/35 px-3 py-2 text-xs text-rose-200">
+              <div className="pocket-login-error" role="alert">
                 {error}
                 {lockSeconds > 0 && <span className="ml-1 font-mono">({lockSeconds}s)</span>}
               </div>
             )}
 
-            <button
-              type="submit"
-              disabled={loading || lockSeconds > 0}
-              className="w-full min-h-[48px] rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 text-white font-semibold text-sm shadow-lg shadow-sky-500/20 disabled:opacity-50 active:scale-[0.98] transition flex items-center justify-center gap-2"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>{loading ? '正在验证...' : status.needs_setup ? '完成初始化并进入' : '解锁终端'}</span>
+            <button type="submit" disabled={loading || lockSeconds > 0} className="pocket-action">
+              {loading ? '正在验证…' : status.needs_setup ? '设置口令并进入' : '解锁工作台'}
+              {loading ? <LoaderCircle className="animate-spin" size={18} /> : <ArrowRight size={18} />}
             </button>
           </form>
         )}
 
-        <div className="space-y-2">
-          <div className="text-center text-[11px] opacity-55 leading-relaxed">
-            连续输错 5 次将自动锁定 15 分钟 · 支持电脑端扫码一键配对
-          </div>
-          <div className="flex items-center justify-center gap-2 pt-1">
-            {(
-              window as unknown as {
-                AgyPocketNative?: { isNativeApp?: () => boolean; openQrScanner?: () => void };
-              }
-            ).AgyPocketNative?.isNativeApp?.() && (
-              <button
-                type="button"
-                onClick={() =>
-                  (
-                    window as unknown as { AgyPocketNative?: { openQrScanner?: () => void } }
-                  ).AgyPocketNative?.openQrScanner?.()
-                }
-                className="px-3 py-1.5 rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-200 text-xs inline-flex items-center gap-1.5 hover:bg-sky-500/25"
-              >
-                <QrCode className="w-3.5 h-3.5" />
-                <span>扫码连接电脑</span>
+        <footer>
+          {!needsLocalSetup && <p>连续输错 5 次将锁定 15 分钟</p>}
+          <div>
+            {native?.isNativeApp?.() && native.openQrScanner && (
+              <button type="button" onClick={() => native.openQrScanner?.()}>
+                <QrCode size={16} />扫码连接电脑
               </button>
             )}
-            <button
-              type="button"
-              onClick={onOpenManual}
-              className="px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-xs inline-flex items-center gap-1.5 hover:bg-white/10"
-            >
-              <BookOpen className="w-3.5 h-3.5 text-sky-300" />
-              <span>查看使用说明书</span>
+            <button type="button" onClick={onOpenManual}>
+              <BookOpen size={16} />使用说明
             </button>
           </div>
-        </div>
+        </footer>
       </div>
-    </div>
+    </main>
   );
 }

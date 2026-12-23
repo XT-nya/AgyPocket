@@ -1,14 +1,14 @@
 {
   "id": "/",
-  "name": "AgyPocket · 反重力远程终端",
+  "name": "AgyPocket · 反重力与 Codex",
   "short_name": "AgyPocket",
-  "description": "随身指挥远程 Antigravity 与电脑的轻量级黑曜远程终端",
+  "description": "在手机上与电脑端的 Antigravity 和 Codex 对话，审批任务或遥控电脑。",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0a0c12",
-  "theme_color": "#0a0c12",
+  "background_color": "#090b10",
+  "theme_color": "#090b10",
   "icons": [
     {
       "src": "/icon-192.png",

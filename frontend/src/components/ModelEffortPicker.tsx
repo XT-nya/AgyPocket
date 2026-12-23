@@ -528,7 +528,7 @@ export function ModelEffortPicker({
                         className="min-h-[42px] rounded-xl bg-violet-500/20 border border-violet-400/45 text-violet-100 font-medium flex items-center justify-center gap-1.5 px-3"
                       >
                         <MonitorSmartphone className="w-4 h-4 shrink-0" />
-                        <span>去 Tab 2 点桌面模型栏</span>
+                        <span>去电脑遥控点桌面模型栏</span>
                       </button>
                     </div>
                   </div>

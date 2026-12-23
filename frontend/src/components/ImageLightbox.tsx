@@ -5,9 +5,11 @@ import { withMediaAuthUrl } from '../api/client';
 interface ImageLightboxProps {
   image: { src: string; alt: string } | null;
   onClose: () => void;
+  downloadName?: string;
+  canDownload?: boolean;
 }
 
-export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
+export function ImageLightbox({ image, onClose, downloadName, canDownload = true }: ImageLightboxProps) {
   const [scale, setScale] = useState(1);
   const [loading, setLoading] = useState(true);
   const [errored, setErrored] = useState(false);
@@ -34,7 +36,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
 
   const authedSrc = withMediaAuthUrl(image.src);
   const imgSrc =
-    retryKey > 0
+    retryKey > 0 && !authedSrc.startsWith('blob:')
       ? `${authedSrc}${authedSrc.includes('?') ? '&' : '?'}_r=${retryKey}`
       : authedSrc;
   const downloadHref =
@@ -94,14 +96,14 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
           >
             <ZoomIn className="w-4 h-4" />
           </button>
-          <a
+          {canDownload && <a
             href={downloadHref}
-            download={image.alt || 'image'}
+            download={downloadName || image.alt || 'image'}
             className="h-8 px-2.5 rounded-xl bg-sky-500/25 border border-sky-400/40 text-sky-100 text-xs inline-flex items-center gap-1"
           >
             <Download className="w-3.5 h-3.5" />
             <span>原图</span>
-          </a>
+          </a>}
           <button
             type="button"
             onClick={onClose}

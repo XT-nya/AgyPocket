@@ -306,6 +306,9 @@ public class MainActivity extends Activity {
                 Intent intent;
                 try {
                     intent = fileChooserParams.createIntent();
+                    if (fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
                 } catch (Exception e) {
                     intent = new Intent(Intent.ACTION_GET_CONTENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -1025,7 +1028,7 @@ public class MainActivity extends Activity {
         tv.setLineSpacing(6f, 1.15f);
         tv.setText(
                 "1. 快速上手与配对\n"
-                        + "• 在电脑端运行「启动反重力远程终端.bat」，首次按提示设置口令并选择接入方式（局域网 / Cloudflare 隧道 / SakuraFrp / Tailscale）。\n"
+                        + "• 在 Windows 解压并打开 AgyPocket.exe，首次设置口令和访问方式，保存并启动。在连接中心显示配对码。\n"
                         + "• 使用本 App 扫描电脑端生成的二合一二维码，可自动绑定设备名称、连接模式、HTTPS 自签证书指纹并免密直进。\n\n"
                         + "2. 固定模式（Fixed）vs 临时模式（Temp）\n"
                         + "• 固定模式：适合局域网固定 IP、SakuraFrp、Tailscale 或 Cloudflare Named Tunnel。断网重连失败时会停留在离线重试页。\n"
@@ -1036,11 +1039,15 @@ public class MainActivity extends Activity {
                         + "• 支持左/右键按住、带虚线引导的按住拖动、短按/长按连点，以及右下/右上角红色 Esc 急停（自动防卡键）。\n\n"
                         + "4. 三指轻触快捷面板\n"
                         + "• 在任意界面三指同时轻触屏幕，即可呼出设置面板：随时扫码、切换固定/临时模式、在多台已保存电脑间切换、或开启极致沉浸全屏。\n\n"
-                        + "5. 工作台效率特性（v2.2.0–v2.3.0）\n"
+                        + "5. 工作台效率特性\n"
                         + "• 左侧抽屉支持按项目折叠/展开会话、记住折叠状态、一键全折/全展以及关键词搜索。\n"
                         + "• 适配 Antigravity v2.39+ 原生 Sidecar --as-user --model，锁屏后台也可原生续聊与原地切换模型。\n"
                         + "• 工作时间轴折叠展示每阶段耗时、指令明细与过程图，点击图片打开全屏缩放灯箱，支持 agy-meme v2 表情贴纸。\n"
-                        + "• 30 天滑动续期免重登、固定模式二维码可复用，并适配 Android 13+ 返回手势逐层关闭浮层后双击退出。"
+                        + "• 30 天滑动续期免重登、固定模式二维码可复用，并适配 Android 13+ 返回手势逐层关闭浮层后双击退出。\n\n"
+                        + "6. Codex 和其他 Agent\n"
+                        + "• 切换到 Codex，选择项目或无项目会话。可追加消息、答题、查看图片、用回形针发送附件，点击文件卡片下载。缓存保留时间和数量在设置中调整。\n"
+                        + "• 若一直等待桌面接收，先撤回到草稿，避免重复发送。在电脑正常退出 Codex 后，打开 AgyPocket 设置，点「启动共享 Codex」，检查直连并保存。以后从共享入口启动。切回独立连接可恢复原模式。\n"
+                        + "• 沿用电脑权限需要在电脑端单独确认。仅向可信设备开放。其他 Agent 在电脑的 Agent 页添加，默认只读。"
         );
         sv.addView(tv);
 
@@ -1168,7 +1175,7 @@ public class MainActivity extends Activity {
         public String getAppInfo() {
             JSONObject obj = new JSONObject();
             try {
-                obj.put("versionName", "2.3.0");
+                obj.put("versionName", "3.0.0-beta.1");
                 obj.put("deviceName", getDeviceName());
                 obj.put("connectionMode", getConnectionMode());
                 obj.put("serverUrl", getServerUrl());

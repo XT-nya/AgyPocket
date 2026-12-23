@@ -1,3 +1,5 @@
+[CmdletBinding()]
+param([string]$KeystorePath)
 $ErrorActionPreference = "Stop"
 
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -47,21 +49,25 @@ if (-not (Test-Path $ZxingJar) -or ((Get-Item $ZxingJar).Length -lt 100000)) {
     }
 }
 
+if ((Get-FileHash -LiteralPath $ZxingJar -Algorithm SHA256).Hash -ne "8D8064C1636FDAEF7189DD9055C7D59950A8940A12F2293956446EC3C109FD82") {
+    throw "Unexpected ZXing binary. Verify the Maven Central artifact before building."
+}
 $BuildDir = Join-Path $ProjectDir "build"
 $DistDir = Join-Path $ProjectDir "dist"
 $ResOut = Join-Path $BuildDir "res"
 $GenOut = Join-Path $BuildDir "gen"
 $ClassesOut = Join-Path $BuildDir "classes"
 $DexOut = Join-Path $BuildDir "dex"
-$Keystore = Join-Path $ProjectDir "agypocket.jks"
+$Keystore = if ($KeystorePath) {
+    (Resolve-Path -LiteralPath $KeystorePath -ErrorAction Stop).Path
+} else { Join-Path $ProjectDir "agypocket.jks" }
 $OutApk = Join-Path $DistDir "AgyPocket.apk"
 
-$KsPass = if ($env:AGYPOCKET_KS_PASS) { $env:AGYPOCKET_KS_PASS } else { "agypocket-local-dev" }
-$KeyPass = if ($env:AGYPOCKET_KEY_PASS) { $env:AGYPOCKET_KEY_PASS } else { $KsPass }
-$KsAlias = if ($env:AGYPOCKET_KS_ALIAS) { $env:AGYPOCKET_KS_ALIAS } else { "agypocket" }
-if (-not $env:AGYPOCKET_KS_PASS) {
-    Write-Host "[Info] AGYPOCKET_KS_PASS not set; using local debug keystore passphrase." -ForegroundColor DarkGray
+if (!$env:AGYPOCKET_KS_PASS) {
+    throw "Set AGYPOCKET_KS_PASS for your signing key before building."
 }
+$KeyPassEnv = if ($env:AGYPOCKET_KEY_PASS) { "AGYPOCKET_KEY_PASS" } else { "AGYPOCKET_KS_PASS" }
+$KsAlias = if ($env:AGYPOCKET_KS_ALIAS) { $env:AGYPOCKET_KS_ALIAS } else { "agypocket" }
 
 if (Test-Path $BuildDir) {
     Remove-Item -Recurse -Force $BuildDir
@@ -70,7 +76,7 @@ New-Item -ItemType Directory -Force -Path $ResOut, $GenOut, $ClassesOut, $DexOut
 
 if (-not (Test-Path $Keystore)) {
     Write-Host "[1/6] Generating local developer signing keystore..."
-    & $Keytool -genkeypair -v -keystore $Keystore -storepass $KsPass -keypass $KeyPass `
+    & $Keytool -genkeypair -v -keystore $Keystore -storepass:env AGYPOCKET_KS_PASS -keypass:env $KeyPassEnv `
         -alias $KsAlias -keyalg RSA -keysize 2048 -validity 10000 `
         -dname "CN=AgyPocket, OU=Mobile, O=AgyPocket, L=Local, ST=Local, C=CN"
     if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
@@ -89,7 +95,7 @@ try {
         --manifest AndroidManifest.xml `
         --java build/gen `
         --min-sdk-version 24 --target-sdk-version 35 `
-        --version-code 4 --version-name "2.3.0" `
+        --version-code 5 --version-name "3.0.0-beta.1" `
         build/res/compiled.zip
     if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed with exit code $LASTEXITCODE" }
 } finally {
@@ -136,8 +142,8 @@ $AlignedApk = Join-Path $BuildDir "aligned.apk"
 & $ZipAlign -f -p 4 $UnalignedApk $AlignedApk
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed with exit code $LASTEXITCODE" }
 
-& $ApkSigner sign --ks $Keystore --ks-pass "pass:$KsPass" --ks-key-alias $KsAlias `
-    --key-pass "pass:$KeyPass" --out $OutApk $AlignedApk
+& $ApkSigner sign --ks $Keystore --ks-pass "env:AGYPOCKET_KS_PASS" --ks-key-alias $KsAlias `
+    --key-pass "env:$KeyPassEnv" --out $OutApk $AlignedApk
 if ($LASTEXITCODE -ne 0) { throw "apksigner sign failed with exit code $LASTEXITCODE" }
 
 & $ApkSigner verify --verbose $OutApk

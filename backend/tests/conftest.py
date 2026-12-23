@@ -16,6 +16,7 @@ from app.main import app, auth_rate_limiter, pairing_store  # noqa: E402
 @pytest.fixture()
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("AGYPOCKET_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AGYPOCKET_RUNTIME_DIR", str(tmp_path / "runtime"))
     auth_rate_limiter.clear_all()
     pairing_store._entries.clear()
     yield tmp_path

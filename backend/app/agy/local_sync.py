@@ -19,7 +19,7 @@ from app.agy.media import (
     resolve_media_items,
     rewrite_markdown_media,
 )
-from app.agy.sessions import SILENCE_SECONDS, ChatMessage, session_store, sync_message_status
+from app.agy.sessions import SILENCE_SECONDS, ChatMessage, ChatSession, session_store, sync_message_status
 from app.agy.telemetry import read_conversation_telemetry
 
 SYNC_SCHEMA_VERSION = "v6"
@@ -99,6 +99,7 @@ class LocalConversationIndex:
 
 
 _stopped_fingerprints: dict[str, str] = {}
+_pause_suppressed_until: dict[str, float] = {}
 
 
 def mark_stopped(item: LocalConversationIndex) -> None:
@@ -109,9 +110,58 @@ def mark_stopped(item: LocalConversationIndex) -> None:
     item.app_status = "idle"
 
 
+def clear_stopped(conversation_id: str) -> None:
+    cid = (conversation_id or "").strip()
+    if cid:
+        _stopped_fingerprints.pop(cid, None)
+
+
+def suppress_running_status(conversation_id: str, duration: float = 45.0) -> None:
+    """Prevent stale DB or winding-down transcript bytes from bouncing a paused chat back to running."""
+    cid = (conversation_id or "").strip()
+    if cid:
+        _pause_suppressed_until[cid] = time.time() + max(0.5, float(duration))
+
+
+def clear_running_suppression(conversation_id: str) -> None:
+    cid = (conversation_id or "").strip()
+    if cid:
+        _pause_suppressed_until.pop(cid, None)
+
+
+def is_running_suppressed(conversation_id: str) -> bool:
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return False
+    until = _pause_suppressed_until.get(cid)
+    if until is None:
+        return False
+    if time.time() > until:
+        _pause_suppressed_until.pop(cid, None)
+        return False
+    return True
+
+
+def _is_agentapi_user_system_message(raw: str) -> bool:
+    if not raw or "<SYSTEM_MESSAGE>" not in raw:
+        return False
+    for block in SYSTEM_MESSAGE_RE.findall(raw):
+        stripped = block.strip()
+        if not stripped.startswith("[Message]") or "content=" not in stripped:
+            continue
+        header, body = stripped.split("content=", 1)
+        if not (SYSTEM_SENDER_RE.search(header) and SYSTEM_HIGH_PRIO_RE.search(header)):
+            continue
+        cleaned = body.strip()
+        if cleaned and not cleaned.startswith("[Notice") and not cleaned.startswith("[plan review"):
+            return True
+    return False
+
+
 def _effective_status(path: Path | None, fallback: str, updated: float) -> str:
     """Ignore historical RUNNING tool rows. Only the latest complete step is authoritative."""
-    last = {}
+    last: dict[str, Any] = {}
+    last_is_user_sys = False
     if path:
         try:
             with path.open("rb") as stream:
@@ -131,24 +181,36 @@ def _effective_status(path: Path | None, fallback: str, updated: float) -> str:
                         row = json.loads(line)
                     except (ValueError, UnicodeError):
                         continue
-                    if isinstance(row, dict) and row.get("type") != "SYSTEM_MESSAGE":
-                        last = row
-                        break
+                    if not isinstance(row, dict):
+                        continue
+                    rtype = row.get("type")
+                    if rtype == "SYSTEM_MESSAGE":
+                        if _is_agentapi_user_system_message(str(row.get("content") or "")):
+                            last = row
+                            last_is_user_sys = True
+                            break
+                        continue
+                    last = row
+                    break
             updated = _parse_iso_ts(last.get("created_at")) or path.stat().st_mtime
         except OSError:
             pass
     state = str(last.get("status") or "").upper()
     if state in {"FAILED", "ERROR"}:
         return "error"
+    if state in {"CANCELLED", "CANCELED", "ABORTED"}:
+        return "idle"
+    if last.get("type") in {"ERROR_MESSAGE", "CORTEX_STEP_TYPE_ERROR_MESSAGE"}:
+        return "idle"
     if last.get("type") == "PLANNER_RESPONSE" and not last.get("tool_calls") and state in {
-        "", "DONE", "COMPLETED", "FINISHED", "SUCCESS", "CANCELLED"
+        "", "DONE", "COMPLETED", "FINISHED", "SUCCESS", "CANCELLED", "CANCELED"
     }:
         return "idle"
     if time.time() - updated > SILENCE_SECONDS:
         return "error" if fallback == "error" else "idle"
     if state in {"RUNNING", "STREAMING", "PENDING", "IN_PROGRESS"} or last.get("tool_calls"):
         return "running"
-    if last.get("type") in {"USER_INPUT", "GENERIC", "TOOL_RESULT"} and fallback != "error":
+    if (last_is_user_sys or last.get("type") in {"USER_INPUT", "GENERIC", "TOOL_RESULT"}) and fallback != "error":
         return "running"
     return fallback
 
@@ -160,6 +222,8 @@ def _refresh_index(item: LocalConversationIndex) -> None:
         item.app_status = "idle"
     elif stopped:
         _stopped_fingerprints.pop(item.conversation_id, None)
+    if is_running_suppressed(item.conversation_id) and item.app_status == "running":
+        item.app_status = "idle"
     item.fingerprint += f":{item.app_status}"
 
 
@@ -198,6 +262,10 @@ def _read_cached_model_name(cid: str, conv_db_dir: Path) -> str:
     return model_name
 
 
+class IndexUnavailable(RuntimeError):
+    """A partial desktop index must not be used to prune the local cache."""
+
+
 def _query_summaries_safe(
     db_path: Path,
     conversation_id: str | None = None,
@@ -217,6 +285,8 @@ def _query_summaries_safe(
         optional = ["project_id", "status", "not_fully_idle", "killed"]
         select_cols = [c for c in wanted + optional if c in cols]
         if "conversation_id" not in select_cols:
+            if conversation_id is None:
+                raise IndexUnavailable("桌面会话索引暂不可读")
             return [], set()
         if conversation_id:
             rows = con.execute(
@@ -241,7 +311,9 @@ def _query_summaries_safe(
             item = dict(zip(select_cols, r))
             out.append(item)
         return out, parent_children
-    except Exception:
+    except (sqlite3.Error, OSError) as exc:
+        if conversation_id is None:
+            raise IndexUnavailable("桌面会话索引暂不可读") from exc
         return [], set()
     finally:
         if con is not None:
@@ -685,9 +757,13 @@ def align_local_sessions(
 ) -> dict[str, Any]:
     """Compare lightweight fingerprints against client & server caches without parsing transcripts."""
     fp_map = client_fingerprints or {}
-    local_items, excluded_ids = _scan_local_antigravity_index_with_excluded(roots=roots)
-    valid_ids = {item.conversation_id for item in local_items}
-    pruned_ids = session_store.prune_local_sessions(valid_ids, excluded_agy_ids=excluded_ids)
+    targets = roots if roots is not None else get_default_antigravity_roots()
+    local_items, excluded_ids = _scan_local_antigravity_index_with_excluded(roots=targets)
+    cached, pruned_ids = session_store.local_snapshot(
+        {item.conversation_id: item.app_status for item in local_items},
+        excluded_ids,
+        prune_missing=bool(targets) and all((root / "conversation_summaries.db").is_file() for root in targets),
+    )
 
     out_items: list[dict[str, Any]] = []
     counts = {"total": len(local_items), "new": 0, "needs_update": 0, "up_to_date": 0}
@@ -695,15 +771,13 @@ def align_local_sessions(
     for item in local_items:
         cid = item.conversation_id
         client_fp = fp_map.get(cid, "")
-        srv = session_store.find_by_agy_conversation_id(cid)
-        if srv and srv.app_status != item.app_status:
-            session_store.update_session(srv.id, app_status=item.app_status)
+        srv = cached.get(cid)
         server_cached = bool(srv and srv.sync_fingerprint == item.fingerprint)
 
         if not client_fp:
             sync_status = "new"
             counts["new"] += 1
-        elif client_fp != item.fingerprint:
+        elif client_fp != item.fingerprint or not server_cached:
             sync_status = "needs_update"
             counts["needs_update"] += 1
         else:
@@ -740,7 +814,9 @@ def pull_local_sessions(
     local_items = scan_local_antigravity_index(roots=roots)
     requested = set(conversation_ids) if conversation_ids is not None else None
 
-    synced_sessions: list[dict[str, Any]] = []
+    cached, _ = session_store.local_snapshot()
+    changes: dict[str, ChatSession] = {}
+    selected: list[str] = []
     parsed_count = 0
     cache_hit_count = 0
 
@@ -749,28 +825,26 @@ def pull_local_sessions(
         if requested is not None:
             if cid not in requested:
                 continue
-        srv = session_store.find_by_agy_conversation_id(cid)
-        if requested is None and fp_map.get(cid) == item.fingerprint:
-            if srv and srv.app_status != item.app_status:
-                session_store.update_session(srv.id, app_status=item.app_status)
-            continue
+        srv = cached.get(cid)
         if srv and srv.sync_fingerprint == item.fingerprint:
-            cache_hit_count += 1
             if item.app_status != srv.app_status or (item.active_model and item.active_model != srv.active_model):
-                updated_srv = session_store.update_session(
-                    srv.id,
-                    app_status=item.app_status,
-                    active_model=item.active_model or srv.active_model,
-                    project_id=item.project_id or srv.project_id,
-                )
-                if updated_srv:
-                    srv = updated_srv
-            synced_sessions.append(srv.model_dump())
+                updated = srv.model_copy(deep=True, update={
+                    "app_status": item.app_status,
+                    "active_model": item.active_model or srv.active_model,
+                    "project_id": item.project_id or srv.project_id,
+                })
+                sync_message_status(updated.messages, updated.app_status)
+                changes[cid] = updated
+            if requested is None and fp_map.get(cid) == item.fingerprint:
+                continue
+            cache_hit_count += 1
+            selected.append(cid)
             continue
 
         parsed_msgs = parse_transcript_messages(item.transcript_path, item.full_path)
         parsed_count += 1
-        saved = session_store.upsert_synced_session(
+        changes[cid] = session_store.build_synced_session(
+            previous=srv,
             agy_conv_id=cid,
             title=item.title,
             workspace_dir=item.workspace_dir,
@@ -782,23 +856,24 @@ def pull_local_sessions(
             active_model=item.active_model,
             app_status=item.app_status,
         )
-        synced_sessions.append(saved.model_dump())
+        selected.append(cid)
 
+    saved = session_store.commit_local_changes(cached, changes)
     return {
-        "synced_sessions": synced_sessions,
+        "synced_sessions": [saved[cid].model_dump() for cid in selected if cid in saved],
         "parsed_count": parsed_count,
         "cache_hit_count": cache_hit_count,
     }
 
 
-def get_single_conversation_snapshot(
+def get_single_conversation_index(
     conversation_id: str,
     roots: list[Path] | None = None,
-) -> tuple[LocalConversationIndex | None, list[ChatMessage] | None]:
-    """Read O(1) lightweight index & parsed messages for one live conversation without full scans."""
+) -> LocalConversationIndex | None:
+    """Read O(1) lightweight index metadata for one live conversation without parsing transcript body."""
     cid = (conversation_id or "").strip()
     if not cid:
-        return None, None
+        return None
 
     target_roots = roots if roots is not None else get_default_antigravity_roots()
     best: LocalConversationIndex | None = None
@@ -887,8 +962,19 @@ def get_single_conversation_snapshot(
                 best = entry
 
     if best is None:
-        return None, None
+        return None
     _refresh_index(best)
+    return best
+
+
+def get_single_conversation_snapshot(
+    conversation_id: str,
+    roots: list[Path] | None = None,
+) -> tuple[LocalConversationIndex | None, list[ChatMessage] | None]:
+    """Read O(1) lightweight index & parsed messages for one live conversation without full scans."""
+    best = get_single_conversation_index(conversation_id, roots=roots)
+    if best is None:
+        return None, None
     msgs = parse_transcript_messages(best.transcript_path, best.full_path)
     sync_message_status(msgs, best.app_status)
     return best, msgs

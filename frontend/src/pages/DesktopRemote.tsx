@@ -11,7 +11,6 @@ import {
   Monitor,
   MousePointerClick,
   Move,
-  OctagonAlert,
   Pause,
   Play,
   RotateCw,
@@ -24,17 +23,22 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api, type DesktopControlItem, type TelemetryData } from '../api/client';
+import { codex, errorMessage, type RemoteDraft } from '../api/codex';
 import { ManagedWebSocket } from '../api/ws';
+import { remoteText } from '../utils/codexComposer';
 import {
   type CanvasBoundaryMode,
+  type QualityPreset,
   type RemotePrefs,
   TOOLBAR_BUTTON_ITEMS,
   type ToolbarButtonKey,
 } from '../utils/remotePrefs';
 
 interface DesktopRemoteProps {
+  codexDraft?: RemoteDraft;
   fullscreen: boolean;
   remotePrefs: RemotePrefs;
+  onChangeRemotePrefs: (next: RemotePrefs) => void;
   onFullscreenChange: (fs: boolean) => void;
   onToast: (msg: string) => void;
 }
@@ -64,6 +68,7 @@ interface FrameMeta {
 
 const HOTKEYS = [
   { label: 'Enter', chord: 'ENTER' },
+  { label: 'Esc', chord: 'ESC' },
   { label: '退格', chord: 'BACKSPACE' },
   { label: 'Tab', chord: 'TAB' },
   { label: 'Ctrl+C', chord: 'CTRL+C' },
@@ -105,7 +110,14 @@ function clampPan(
   };
 }
 
-export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onToast }: DesktopRemoteProps) {
+export function DesktopRemote({
+  codexDraft,
+  fullscreen,
+  remotePrefs,
+  onChangeRemotePrefs,
+  onFullscreenChange,
+  onToast,
+}: DesktopRemoteProps) {
   const [frameUrl, setFrameUrl] = useState<string>('');
   const [meta, setMeta] = useState<FrameMeta>({
     width: 1920,
@@ -117,7 +129,7 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
     screen_locked: false,
   });
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
-  const [preset, setPreset] = useState<'fast' | 'balanced' | 'hd'>('balanced');
+  const preset: QualityPreset = remotePrefs.qualityPreset;
   const [paused, setPaused] = useState(false);
   const [mode, setMode] = useState<'crosshair' | 'controls'>('crosshair');
   const [touchBehavior, setTouchBehavior] = useState<'aim' | 'pan'>('aim');
@@ -139,7 +151,10 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 360, h: 400 });
-  const [textInput, setTextInput] = useState('');
+  const [textInput, setTextInput] = useState(() => remoteText(codexDraft?.text || ''));
+  const [hasDraft, setHasDraft] = useState(Boolean(codexDraft));
+  const [openingThread, setOpeningThread] = useState(false);
+  const [typing, setTyping] = useState(false);
   const [leftHeld, setLeftHeld] = useState(false);
   const [rightHeld, setRightHeld] = useState(false);
   const [dragOrigin, setDragOrigin] = useState<{ nx: number; ny: number; sx: number; sy: number } | null>(null);
@@ -171,6 +186,23 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
   const rightHeldRef = useRef(rightHeld);
   const dragOriginRef = useRef(dragOrigin);
   const aimCoordsRef = useRef({ sx: 960, sy: 540 });
+  const presetRef = useRef<QualityPreset>(preset);
+  const pausedRef = useRef<boolean>(paused);
+
+  useEffect(() => {
+    presetRef.current = preset;
+  }, [preset]);
+  useEffect(() => {
+    pausedRef.current = paused;
+  }, [paused]);
+
+  const handlePresetChange = useCallback(
+    (nextPreset: QualityPreset) => {
+      presetRef.current = nextPreset;
+      onChangeRemotePrefs({ ...remotePrefs, qualityPreset: nextPreset });
+    },
+    [onChangeRemotePrefs, remotePrefs]
+  );
 
   useEffect(() => {
     leftHeldRef.current = leftHeld;
@@ -419,8 +451,14 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
   ]);
 
   useEffect(() => {
+    const initialPreset = presetRef.current;
     const ws = new ManagedWebSocket({
-      path: '/ws/desktop',
+      path: `/ws/desktop?preset=${encodeURIComponent(initialPreset)}`,
+      onState: (nextState) => {
+        if (nextState === 'open') {
+          ws.sendJson({ type: 'config', preset: presetRef.current, paused: pausedRef.current });
+        }
+      },
       onJson: (msg) => {
         if (msg.type === 'frame_meta') {
           setMeta(msg as unknown as FrameMeta);
@@ -719,14 +757,39 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
     rapidTriggeredContinuousRef.current = false;
   };
 
+  const openThread = async () => {
+    if (!codexDraft || openingThread || typing) return;
+    setOpeningThread(true);
+    try {
+      await codex.open(codexDraft.threadId);
+      onToast('已请求打开原会话，请在画面中核对标题和光标');
+    } catch (e) {
+      onToast(errorMessage(e));
+    } finally {
+      setOpeningThread(false);
+    }
+  };
+  const draftHint = hasDraft && codexDraft && <div className="text-xs leading-5">
+    <div className="flex items-center gap-2">
+      <span className="min-w-0 flex-1 truncate font-medium" title={codexDraft.title}>Codex · {codexDraft.title}</span>
+      <button type="button" disabled={openingThread || typing} onClick={openThread}
+        className="shrink-0 rounded-lg px-2 py-1 bg-sky-500/15 text-sky-300 disabled:opacity-50">打开原会话</button>
+    </div>
+    <p>选中电脑上的输入框，再点「输入草稿」。核对后在电脑端发送。
+      {/[\r\n\u2028\u2029]/.test(codexDraft.text) && '换行已转为空格，Codex 页保留原文。'}</p>
+  </div>;
   const handleSendText = async () => {
-    if (!textInput) return;
+    if (!textInput || typing || openingThread) return;
+    setTyping(true);
     try {
       await api.desktopAction({ kind: 'text', text: textInput });
       setTextInput('');
-      onToast('文本已输入到电脑光标处');
+      setHasDraft(false);
+      onToast(hasDraft ? '已请求输入，请在电脑端核对并发送' : '文本已输入到电脑光标处');
     } catch {
       onToast('文本发送失败');
+    } finally {
+      setTyping(false);
     }
   };
 
@@ -735,16 +798,6 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
       await api.desktopAction({ kind: 'hotkey', hotkey: chord });
     } catch {
       onToast('快捷键发送失败');
-    }
-  };
-
-  const handleEmergencyEsc = async () => {
-    releaseAllHeldInputs();
-    try {
-      await api.emergencyEsc();
-      onToast('已触发系统级 Esc 急停（已释放所有按住键）');
-    } catch {
-      onToast('Esc 急停发送失败');
     }
   };
 
@@ -938,7 +991,7 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
           <Lock className="w-8 h-8 text-amber-400 mx-auto" />
           <div className="font-semibold">远程电脑当前处于锁屏状态</div>
           <p className="text-xs opacity-75 leading-relaxed">
-            Windows 锁屏界面会阻止普通程序抓取画面和输入鼠标。Tab 1 的反重力对话仍可正常使用；如需使用 Tab 2 遥控屏幕，建议电脑端保持解锁并仅关闭显示器电源。
+            Windows 锁屏时无法查看或操作屏幕。反重力和 Codex 工作台仍可收发后台任务，解锁后可继续遥控电脑。
           </p>
         </div>
       ) : (
@@ -1085,15 +1138,6 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
               <div className="pointer-events-auto flex items-center gap-1 px-2 py-1 rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 text-xs overflow-x-auto obsidian-scroll max-w-full shadow-xl">
                 <button
                   type="button"
-                  onClick={handleEmergencyEsc}
-                  className="shrink-0 px-2.5 py-1.5 rounded-xl bg-rose-600 text-white font-bold flex items-center gap-1 active:scale-95"
-                >
-                  <OctagonAlert className="w-3.5 h-3.5" />
-                  <span>Esc</span>
-                </button>
-
-                <button
-                  type="button"
                   onClick={() => {
                     if (mode === 'crosshair') {
                       switchToControlsMode();
@@ -1137,7 +1181,7 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
                 <select
                   aria-label="画面清晰度"
                   value={preset}
-                  onChange={(e) => setPreset(e.target.value as 'fast' | 'balanced' | 'hd')}
+                  onChange={(e) => handlePresetChange(e.target.value as QualityPreset)}
                   className="shrink-0 px-1.5 py-1.5 rounded-xl bg-black/55 border border-white/15 text-xs"
                 >
                   <option value="fast">流畅</option>
@@ -1277,25 +1321,27 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
                   <X className="w-4 h-4" />
                 </button>
               </div>
+              {draftHint}
               <div className="flex items-center gap-2">
                 <input
                   type="text"
                   value={textInput}
+                  readOnly={typing}
                   onChange={(e) => setTextInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSendText();
+                    if (!hasDraft && e.key === 'Enter' && !e.nativeEvent.isComposing) void handleSendText();
                   }}
                   placeholder="输入文本发送到电脑光标处..."
-                  className="flex-1 min-h-[38px] rounded-xl bg-black/50 border border-white/20 px-3 text-sm focus:outline-none focus:border-sky-400"
+                  className="flex-1 min-w-0 min-h-[38px] rounded-xl bg-black/50 border border-white/20 px-3 text-sm focus:outline-none focus:border-sky-400"
                 />
                 <button
                   type="button"
                   onClick={handleSendText}
-                  disabled={!textInput}
-                  className="w-10 h-[38px] rounded-xl bg-sky-500 text-white flex items-center justify-center disabled:opacity-40"
-                  aria-label="发送输入文本"
+                  disabled={!textInput || typing || openingThread}
+                  className="shrink-0 min-w-10 px-3 h-[38px] text-xs rounded-xl bg-sky-500 text-white flex items-center justify-center disabled:opacity-40"
+                  aria-label={hasDraft ? '输入草稿' : '发送输入文本'}
                 >
-                  <Send className="w-4 h-4" />
+                  {hasDraft ? '输入草稿' : <Send className="w-4 h-4" />}
                 </button>
               </div>
             </div>
@@ -1307,9 +1353,9 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
 
   return (
     <div ref={rootRef} className="flex-1 min-h-0 flex flex-col">
-      {/* Top Status + Prominent Emergency Esc */}
+      {/* Top Status Strip */}
       <div className="px-3 py-1.5 border-b border-white/10 flex items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <Monitor className="w-4 h-4 text-sky-400 shrink-0" />
           <div className="min-w-0">
             <div className="font-medium truncate">
@@ -1321,15 +1367,6 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
             </div>
           </div>
         </div>
-
-        <button
-          type="button"
-          onClick={handleEmergencyEsc}
-          className="shrink-0 min-h-[38px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow-lg shadow-rose-600/30 flex items-center gap-1.5 active:scale-95 transition"
-        >
-          <OctagonAlert className="w-4 h-4" />
-          <span>Esc 急停</span>
-        </button>
       </div>
 
       {/* Mode & Zoom Toolbar */}
@@ -1398,7 +1435,7 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
           <select
             aria-label="画面清晰度"
             value={preset}
-            onChange={(e) => setPreset(e.target.value as 'fast' | 'balanced' | 'hd')}
+            onChange={(e) => handlePresetChange(e.target.value as QualityPreset)}
             className="px-2 py-1.5 rounded-lg bg-black/35 border border-white/15 text-xs"
           >
             <option value="fast">流畅省流</option>
@@ -1503,25 +1540,27 @@ export function DesktopRemote({ fullscreen, remotePrefs, onFullscreenChange, onT
           ))}
         </div>
 
+        {draftHint}
         <div className="flex items-center gap-2">
           <input
             type="text"
             value={textInput}
+            readOnly={typing}
             onChange={(e) => setTextInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') handleSendText();
+              if (!hasDraft && e.key === 'Enter' && !e.nativeEvent.isComposing) void handleSendText();
             }}
             placeholder="输入中文/英文直接打字到电脑当前光标处..."
-            className="flex-1 min-h-[40px] rounded-xl bg-black/30 border border-white/15 px-3 text-sm focus:outline-none focus:border-sky-400"
+            className="flex-1 min-w-0 min-h-[40px] rounded-xl bg-black/30 border border-white/15 px-3 text-sm focus:outline-none focus:border-sky-400"
           />
           <button
             type="button"
             onClick={handleSendText}
-            disabled={!textInput}
-            className="w-11 h-[40px] rounded-xl bg-sky-500 text-white flex items-center justify-center disabled:opacity-40 active:scale-95"
-            aria-label="发送输入文本"
+            disabled={!textInput || typing || openingThread}
+            className="shrink-0 min-w-11 px-3 h-[40px] text-xs rounded-xl bg-sky-500 text-white flex items-center justify-center disabled:opacity-40 active:scale-95"
+            aria-label={hasDraft ? '输入草稿' : '发送输入文本'}
           >
-            <Send className="w-4 h-4" />
+            {hasDraft ? '输入草稿' : <Send className="w-4 h-4" />}
           </button>
         </div>
       </div>

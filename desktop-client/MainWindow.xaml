@@ -1,0 +1,372 @@
+<Window x:Class="AgyPocket.Desktop.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:AgyPocket.Desktop"
+        Title="AgyPocket" WindowStartupLocation="CenterScreen" Width="1080" Height="728" MinWidth="868" MinHeight="608"
+        FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14" Background="{DynamicResource Canvas}" Foreground="{DynamicResource Ink}" UseLayoutRounding="True">
+  <WindowChrome.WindowChrome><WindowChrome CaptionHeight="58" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/></WindowChrome.WindowChrome>
+  <Window.Resources>
+    <Style TargetType="Border" x:Key="Badge">
+      <Setter Property="Width" Value="40"/><Setter Property="Height" Value="40"/><Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="VerticalAlignment" Value="Center"/><Setter Property="HorizontalAlignment" Value="Left"/>
+    </Style>
+    <Style TargetType="TextBlock" x:Key="Glyph">
+      <Setter Property="FontFamily" Value="{StaticResource Symbols}"/><Setter Property="FontSize" Value="19"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="ThemeTile" TargetType="RadioButton" BasedOn="{StaticResource {x:Type RadioButton}}">
+      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="Tile" BorderBrush="{DynamicResource Line}" BorderThickness="1" Background="{DynamicResource FieldFill}" Padding="10,8" CornerRadius="9">
+              <DockPanel>
+                <TextBlock x:Name="Mark" DockPanel.Dock="Right" Text="&#xE73E;" FontFamily="{StaticResource Symbols}" Foreground="{DynamicResource Accent}" Visibility="Collapsed"/>
+                <ContentPresenter/>
+              </DockPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Tile" Property="Background" Value="{DynamicResource Soft}"/>
+                <Setter TargetName="Tile" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tile" Property="BorderBrush" Value="{DynamicResource Accent}"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Tile" Property="BorderBrush" Value="{DynamicResource Ink}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <Grid x:Name="Frame" Background="{DynamicResource Canvas}">
+    <Grid.RowDefinitions><RowDefinition Height="66"/><RowDefinition/><RowDefinition Height="42"/></Grid.RowDefinitions>
+    <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
+      <Grid Margin="24,0,10,0">
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+          <Path Width="30" Height="28" Stretch="Uniform" Fill="{DynamicResource Accent}" Data="M1 27L12 3Q15 -2 18 3L29 27H22L15 11L8 27Z M12 27L15 20L18 27Z"/>
+          <TextBlock Margin="10,0,0,3" FontSize="21" FontWeight="SemiBold" Text="AgyPocket"/>
+        </StackPanel>
+        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Orientation="Horizontal" WindowChrome.IsHitTestVisibleInChrome="True">
+          <Button x:Name="HomeTab" Style="{StaticResource Plain}" Click="Home_Click">
+            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Symbols}" Text="&#xE80F;" Margin="0,0,8,0"/><TextBlock Text="连接中心"/></StackPanel>
+          </Button>
+          <Button x:Name="WorkTab" Style="{StaticResource Plain}" Margin="6,0" Click="Work_Click">
+            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Symbols}" Text="&#xE8F2;" Margin="0,0,8,0"/><TextBlock Text="工作台"/></StackPanel>
+          </Button>
+          <Button x:Name="AgentsTab" Style="{StaticResource Plain}" Click="Agents_Click" Margin="0,0,6,0">
+            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Symbols}" Text="&#xE774;" Margin="0,0,8,0"/><TextBlock Text="Agent"/></StackPanel>
+          </Button>
+          <Button x:Name="SettingsTab" Style="{StaticResource Plain}" Click="Settings_Click">
+            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Symbols}" Text="&#xE713;" Margin="0,0,8,0"/><TextBlock Text="设置"/></StackPanel>
+          </Button>
+        </StackPanel>
+        <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" WindowChrome.IsHitTestVisibleInChrome="True">
+          <Button Style="{StaticResource IconButton}" Content="&#xE921;" ToolTip="最小化" Click="Minimize_Click"/>
+          <Button x:Name="MaximizeButton" Style="{StaticResource IconButton}" Content="&#xE922;" ToolTip="最大化或还原" Click="Maximize_Click"/>
+          <Button Style="{StaticResource IconButton}" Content="&#xE8BB;" ToolTip="关闭到托盘，手机仍可连接" Click="Hide_Click"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+    <Grid x:Name="HomePage" Grid.Row="1" Margin="26,24,26,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="1.55*"/><ColumnDefinition Width="18"/><ColumnDefinition Width="*" MinWidth="316"/></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height=".94*"/><RowDefinition Height="18"/><RowDefinition Height="1.06*"/></Grid.RowDefinitions>
+      <Border Style="{StaticResource Card}" BorderBrush="{DynamicResource HeroLine}" ClipToBounds="True" Padding="0" Background="{DynamicResource Hero}">
+        <Grid Margin="24,15,14,15">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="1.1*" MinWidth="224"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <Viewbox Grid.Column="1" Stretch="Uniform" Margin="-14,0,0,0" IsHitTestVisible="False">
+            <Canvas Width="264" Height="198">
+              <Ellipse Width="264" Height="198" Fill="{DynamicResource Glow}"/>
+              <Path Stroke="{DynamicResource Orbit}" StrokeThickness="1.1" StrokeDashArray="3,6" Data="M40,122C-4,82 43,21 118,19C208,11 250,70 238,129C229,174 157,190 104,181C57,173 29,147 40,122"/>
+              <Ellipse Width="9" Height="9" Canvas.Left="105" Canvas.Top="15" Fill="{DynamicResource Accent}"/>
+              <Ellipse Width="5" Height="5" Canvas.Left="225" Canvas.Top="57" Fill="{DynamicResource Violet}"/>
+              <Ellipse Width="6" Height="6" Canvas.Left="59" Canvas.Top="159" Fill="{DynamicResource Sky}"/>
+              <Path Fill="{DynamicResource Monitor}" Stroke="{DynamicResource MonitorLine}" StrokeThickness="2" Data="M47,62Q47,54 55,54H182Q190,54 190,62V138H47Z"/>
+              <Path Fill="{DynamicResource Keyboard}" Stroke="{DynamicResource KeyLine}" StrokeThickness="2" Data="M33,138H204L196,146Q193,149 185,149H49Q40,148 33,138Z"/>
+              <Path Stroke="{DynamicResource Accent}" StrokeThickness="4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M69,80L81,91L69,102 M90,103H109"/>
+              <Path Stroke="{DynamicResource Code}" StrokeThickness="3" Data="M69,117H143 M119,83H143 M119,93H133"/>
+              <Rectangle Canvas.Left="163" Canvas.Top="76" Width="58" Height="96" RadiusX="11" RadiusY="11" Stroke="{DynamicResource PhoneLine}" StrokeThickness="2" Fill="{DynamicResource Phone}"/>
+              <Path Stroke="{DynamicResource PhoneDetail}" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M186,84H198 M186,163H198"/>
+              <Path Stroke="{DynamicResource Check}" StrokeThickness="4" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M182,123L189,130L202,116"/>
+              <Path Stroke="{DynamicResource PhoneLine}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M151,53Q169,36 188,53 M158,60Q169,50 180,60 M166,67Q169,64 172,67"/>
+            </Canvas>
+          </Viewbox>
+          <StackPanel VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal">
+              <Ellipse x:Name="Indicator" Fill="{DynamicResource Accent}" Width="8" Height="8" Margin="0,2,9,0"/>
+              <TextBlock Foreground="{DynamicResource HeroLabel}" Text="本机网关" FontSize="13" FontWeight="SemiBold"/>
+            </StackPanel>
+            <TextBlock x:Name="Headline" Text="正在连接" FontSize="30" FontWeight="SemiBold" Margin="0,8,0,4"/>
+            <TextBlock x:Name="DeviceLabel" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource DeviceText}" Text="正在读取配置"/>
+            <StackPanel Margin="0,22,0,0" Orientation="Horizontal">
+              <Button x:Name="ToggleService" Style="{StaticResource Primary}" Content="启动服务" Click="Toggle_Click"/>
+              <Button x:Name="RestartService" Content="重新启动" Click="Restart_Click" Margin="10,0,0,0"/>
+            </StackPanel>
+          </StackPanel>
+        </Grid>
+      </Border>
+      <Border Grid.Row="2" Style="{StaticResource Card}" Padding="22,14,22,10">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="42"/><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+          <TextBlock Text="工作台接入" Style="{StaticResource Title}"/>
+          <Button Style="{StaticResource Plain}" Foreground="{DynamicResource Accent}" HorizontalAlignment="Right" Click="Work_Click" Content="进入工作台  →" Padding="6,4"/>
+          <Grid Grid.Row="1">
+            <Border Style="{StaticResource Badge}" Background="{DynamicResource SkySoft}"><Path Width="23" Height="17" Stretch="Fill" Stroke="{DynamicResource Sky}" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M2,16C7,15 7,2 13,2C19,2 19,15 24,16"/></Border>
+            <TextBlock Text="Antigravity" FontSize="16" Margin="54,0,0,0" FontWeight="SemiBold"/>
+            <TextBlock x:Name="AgyState" HorizontalAlignment="Right" Style="{StaticResource Hint}"/>
+          </Grid>
+          <Grid Grid.Row="2">
+            <Border Style="{StaticResource Badge}" Background="{DynamicResource AccentSoft}"><TextBlock Text="&#xE943;" Style="{StaticResource Glyph}" Foreground="{DynamicResource Accent}"/></Border>
+            <TextBlock Text="Codex" FontSize="16" Margin="54,0,0,0" FontWeight="SemiBold"/>
+            <TextBlock x:Name="CodexState" HorizontalAlignment="Right" Style="{StaticResource Hint}"/>
+          </Grid>
+          <Grid Grid.Row="3">
+            <Border Style="{StaticResource Badge}" Background="{DynamicResource VioletSoft}"><TextBlock Text="&#xE7F4;" Style="{StaticResource Glyph}" Foreground="{DynamicResource Violet}"/></Border>
+            <TextBlock Text="电脑遥控" FontSize="15" Margin="54,0,0,0" FontWeight="SemiBold"/>
+            <TextBlock x:Name="RemoteState" HorizontalAlignment="Right" Style="{StaticResource Hint}"/>
+          </Grid>
+        </Grid>
+      </Border>
+      <Border Grid.Column="2" Grid.RowSpan="3" Style="{StaticResource Card}">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <StackPanel Orientation="Horizontal">
+            <TextBlock Style="{StaticResource Title}" Text="手机连接"/>
+            <Border CornerRadius="6" Background="{DynamicResource TagBackground}" Padding="8,4" Margin="12,0,0,0">
+              <TextBlock x:Name="ModeLabel" Foreground="{DynamicResource TagInk}" FontSize="12"/>
+            </Border>
+          </StackPanel>
+          <Grid Grid.Row="1" Margin="0,12">
+            <StackPanel x:Name="PairCover" VerticalAlignment="Center">
+              <Border Width="86" Height="86" CornerRadius="23" Background="{DynamicResource QrCover}" Margin="0,0,0,20">
+                <Viewbox Width="42" Height="42">
+                  <Path Stroke="{DynamicResource QrIcon}" StrokeThickness="2.5" StrokeLineJoin="Round" Data="M2 2H13V13H2Z M21 2H32V13H21Z M2 21H13V32H2Z M20 19H25V25H32V32H26 M20 28V33 M29 19H33 M6 7.5H9 M25 7.5H28 M6 26.5H9"/>
+                </Viewbox>
+              </Border>
+              <TextBlock x:Name="PairTitle" HorizontalAlignment="Center" Text="扫码连接这台电脑" FontSize="17" FontWeight="SemiBold"/>
+              <TextBlock x:Name="PairCaption" HorizontalAlignment="Center" Margin="0,7,0,0" Style="{StaticResource Hint}" Text="配对码默认隐藏，仅向自己的设备展示"/>
+            </StackPanel>
+            <Image x:Name="PairImage" Visibility="Collapsed" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor" MaxHeight="300"/>
+          </Grid>
+          <UniformGrid Grid.Row="2" Rows="1">
+            <Button x:Name="PairButton" Style="{StaticResource Primary}" Click="Pair_Click" Content="显示配对码"/>
+            <Button x:Name="RotateButton" Click="Rotate_Click" Content="重置配对码" Margin="10,0,0,0" Visibility="Collapsed"/>
+          </UniformGrid>
+          <Border Grid.Row="3" Margin="0,20,0,0" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}" Padding="0,15,0,0">
+            <StackPanel>
+              <TextBlock x:Name="AddressLabel" Style="{StaticResource Hint}"/>
+              <DockPanel Margin="0,4,0,0">
+                <Button x:Name="CopyButton" Style="{StaticResource IconButton}" Content="&#xE8C8;" ToolTip="复制不含配对码的地址" Click="Copy_Click" DockPanel.Dock="Right"/>
+                <TextBlock x:Name="Address" TextTrimming="CharacterEllipsis"/>
+              </DockPanel>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </Border>
+    </Grid>
+    <local:TaskBoard Grid.Row="1" x:Name="WorkPage" Visibility="Collapsed"/>
+    <Grid x:Name="PreviewPage" Grid.Row="1" Visibility="Collapsed" Margin="22,10,22,0">
+      <Grid.RowDefinitions><RowDefinition Height="42"/><RowDefinition/></Grid.RowDefinitions>
+      <DockPanel Margin="0,0,0,6">
+        <Button x:Name="BackToBoard" Style="{StaticResource Plain}" DockPanel.Dock="Left" Padding="8,4" MinHeight="30"
+            Foreground="{DynamicResource Accent}" Content="←  返回工作台" Click="Work_Click"/>
+        <TextBlock x:Name="PreviewTitle" Style="{StaticResource Hint}" TextTrimming="CharacterEllipsis" Margin="14,0,10,0"/>
+      </DockPanel>
+      <ContentControl x:Name="WebSurface" Grid.Row="1" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+    </Grid>
+    <Grid Grid.Row="1" x:Name="AgentsPage" Visibility="Collapsed" Margin="26,20,26,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="310"/><ColumnDefinition Width="18"/><ColumnDefinition/></Grid.ColumnDefinitions>
+      <Border Style="{StaticResource Card}" Padding="17">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+            <Button DockPanel.Dock="Right" Click="AgentsReload_Click" Content="刷新" Padding="10,5"/>
+            <TextBlock Text="我的 Agent" Style="{StaticResource Title}"/>
+          </DockPanel>
+          <Button DockPanel.Dock="Bottom" Click="NewAgent_Click" Margin="0,14,0,0" Content="＋  接入其他 Agent"/>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+              <TextBlock Text="内置" Style="{StaticResource Hint}" Margin="0,0,0,6"/>
+              <Button x:Name="CodexAgentButton" HorizontalContentAlignment="Left" Click="CodexAgent_Click">
+                <StackPanel><TextBlock Text="Codex" FontWeight="SemiBold"/>
+                  <TextBlock x:Name="HookShort" Text="查看追加插件" Style="{StaticResource Hint}" Margin="0,3,0,0"/></StackPanel>
+              </Button>
+              <Button HorizontalContentAlignment="Left" Click="AgyAgent_Click" Margin="0,6,0,0">
+                <StackPanel><TextBlock Text="Antigravity" FontWeight="SemiBold"/>
+                  <TextBlock x:Name="NativeAgyLabel" Text="反重力桥接插件" Style="{StaticResource Hint}" Margin="0,3,0,0"/></StackPanel>
+              </Button>
+              <TextBlock Text="自定义" Style="{StaticResource Hint}" Margin="0,17,0,6"/>
+              <TextBlock x:Name="AgentEmpty" Text="接入后会出现在这里" Style="{StaticResource Hint}" Margin="0,3,0,0"/>
+              <StackPanel x:Name="AgentRows"/>
+            </StackPanel>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+      <Border Grid.Column="2" Style="{StaticResource Card}" Padding="22,18">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="0,0,6,0">
+            <StackPanel x:Name="NativeAgentPane">
+              <TextBlock Text="内置连接" Foreground="{DynamicResource Accent}" FontSize="13" FontWeight="SemiBold"/>
+              <TextBlock x:Name="NativeTitle" Text="Codex 桌面追加" Style="{StaticResource Title}" FontSize="24" Margin="0,8,0,0"/>
+              <TextBlock x:Name="NativeDescription" TextWrapping="Wrap" LineHeight="23" Margin="0,10,0,16"/>
+              <Border Padding="15,12" CornerRadius="12" Background="{DynamicResource Soft}">
+                <TextBlock x:Name="NativeStatus" TextWrapping="Wrap" Foreground="{DynamicResource Accent}" LineHeight="22"/>
+              </Border>
+              <StackPanel x:Name="ReviewPanel">
+                <TextBlock Text="三个本地钩子" FontWeight="SemiBold" Margin="0,18,0,4"/>
+                <TextBlock TextWrapping="Wrap" LineHeight="23" Text="发话时登记当前回合，工具完成时递交补充，准备结束时补收最后的消息。消息只投给匹配的回合。插件不联网，不代替你确认审批。"/>
+                <TextBlock x:Name="HookDetail" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,10,0,12"/>
+                <WrapPanel>
+                  <Button x:Name="InstallHook" Content="审核并接入" Style="{StaticResource Primary}" Click="HookInstall_Click" Margin="0,0,8,7"/>
+                  <Button Content="检查状态" Click="HookCheck_Click" Margin="0,0,8,7"/>
+                  <Button x:Name="RemoveHook" Content="卸载插件" Click="HookRemove_Click" Margin="0,0,0,7"/>
+                </WrapPanel>
+              </StackPanel>
+            </StackPanel>
+            <StackPanel x:Name="CustomPane" Visibility="Collapsed">
+              <TextBlock Text="本机接口  /  v1" Foreground="{DynamicResource Accent}" FontSize="13" FontWeight="SemiBold"/>
+              <TextBlock x:Name="AgentFormTitle" Text="接入其他 Agent" Style="{StaticResource Title}" FontSize="24" Margin="0,8,0,0"/>
+              <TextBlock Text="填写名称，勾选允许的能力。生成后，把提示词发给要接入的 Agent，让它在本机实现适配器。" TextWrapping="Wrap" LineHeight="22" Margin="0,10,0,16"/>
+              <TextBlock Text="显示名称" FontWeight="SemiBold"/>
+              <TextBox x:Name="AgentName" MaxLength="48" Margin="0,7,0,13" AutomationProperties.Name="Agent 名称"/>
+              <TextBlock Text="允许的操作" FontWeight="SemiBold"/>
+              <WrapPanel Margin="0,10,0,9">
+                <CheckBox x:Name="GrantSend" Content="空闲发送" Foreground="{DynamicResource Ink}" Margin="0,2,18,6"/>
+                <CheckBox x:Name="GrantSteer" Content="运行中追加" Foreground="{DynamicResource Ink}" Margin="0,2,18,6"/>
+                <CheckBox x:Name="GrantStop" Content="中断任务" Foreground="{DynamicResource Ink}" Margin="0,2,0,6"/>
+              </WrapPanel>
+              <TextBlock x:Name="AgentStatus" Style="{StaticResource Hint}" TextWrapping="Wrap" LineHeight="21" Margin="0,0,0,18"/>
+              <WrapPanel>
+                <Button x:Name="GeneratePrompt" Style="{StaticResource Primary}" Click="AgentSave_Click" Content="生成接入提示词" Margin="0,0,8,7"/>
+                <Button x:Name="ShowPrompt" Click="AgentPrompt_Click" Content="查看提示词" Margin="0,0,8,7"/>
+                <Button x:Name="ToggleAgent" Click="AgentToggle_Click" Content="停用" Margin="0,0,0,7"/>
+              </WrapPanel>
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+      </Border>
+    </Grid>
+    <ScrollViewer Grid.Row="1" x:Name="SettingsPage" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+      <Grid Margin="26,24,26,0">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1.32*"/><ColumnDefinition Width="18"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Border Style="{StaticResource Card}" VerticalAlignment="Top">
+          <StackPanel>
+            <TextBlock Style="{StaticResource Title}" Text="连接设置" Margin="0,0,0,14"/>
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="16"/><ColumnDefinition Width="112"/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text="设备名称"/><TextBox x:Name="DeviceInput" MaxLength="100" Margin="0,8,0,0"/></StackPanel>
+              <StackPanel Grid.Column="2"><TextBlock Text="网关端口"/><TextBox x:Name="PortInput" MaxLength="5" Margin="0,8,0,0"/></StackPanel>
+            </Grid>
+            <TextBlock Text="访问方式" Margin="0,14,0,4"/>
+            <WrapPanel>
+              <RadioButton Content="已有地址" GroupName="Link" x:Name="External" Checked="Link_Changed"/>
+              <RadioButton Content="临时隧道" GroupName="Link" x:Name="Quick" Checked="Link_Changed"/>
+              <RadioButton Content="命名隧道" GroupName="Link" x:Name="Named" Checked="Link_Changed"/>
+            </WrapPanel>
+            <StackPanel x:Name="UrlGroup">
+              <DockPanel>
+                <Button Style="{StaticResource Plain}" Foreground="{DynamicResource Accent}" DockPanel.Dock="Right" x:Name="LanButton" Click="Lan_Click" Padding="6,4" Content="填入局域网地址"/>
+                <TextBlock Text="手机访问地址"/>
+              </DockPanel>
+              <TextBox x:Name="UrlInput" MaxLength="2048"/>
+            </StackPanel>
+            <TextBlock x:Name="LinkHint" Style="{StaticResource Hint}" TextWrapping="Wrap" LineHeight="21" Margin="0,6,0,0"/>
+            <TextBlock Text="配对方式" Margin="0,12,0,4"/>
+            <WrapPanel><RadioButton x:Name="Fixed" GroupName="Pair" Content="固定配对码"/><RadioButton x:Name="Temporary" GroupName="Pair" Content="一次性配对码"/></WrapPanel>
+            <Border Height="1" Background="{DynamicResource FieldLine}" Margin="0,12,0,12"/>
+            <TextBlock Text="Codex 连接" FontWeight="SemiBold"/>
+            <WrapPanel Margin="0,4,0,0">
+              <RadioButton x:Name="LinkStdio" GroupName="CodexLink" Content="独立连接" IsChecked="True"/>
+              <RadioButton x:Name="LinkDirect" GroupName="CodexLink" Content="桌面直连"/>
+              <RadioButton x:Name="LinkProxy" GroupName="CodexLink" Content="已有代理" Visibility="Collapsed"/>
+            </WrapPanel>
+            <CheckBox x:Name="FollowDesktop" Foreground="{DynamicResource Ink}" Margin="0,6,0,0"
+                      IsEnabled="{Binding IsChecked, ElementName=LinkDirect}" Content="直连时允许手机沿用电脑权限"/>
+            <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" LineHeight="20" Margin="0,8,0,9"
+                       Text="发送常卡住时，先正常退出 Codex，点下方按钮从共享入口打开，再检查直连并保存。勾选跟随权限后，手机可能拥有本机全部操作权限。"/>
+            <WrapPanel>
+              <Button x:Name="LaunchShared" Content="启动共享 Codex" Click="LaunchShared_Click" Padding="12,8" Margin="0,0,8,6"/>
+              <Button x:Name="ProbeShared" Content="检查直连" Click="ProbeShared_Click" Padding="12,8" Margin="0,0,0,6"/>
+            </WrapPanel>
+            <TextBlock x:Name="LinkResult" Style="{StaticResource Hint}" TextWrapping="Wrap" LineHeight="20"/>
+            <StackPanel x:Name="Setup" Visibility="Collapsed">
+              <TextBlock Text="首次使用，设置访问口令（6–128 个字符）" Margin="0,10,0,8"/>
+              <UniformGrid Columns="2">
+                <PasswordBox x:Name="NewPassword" Padding="8" MaxLength="128" Background="{DynamicResource FieldFill}" Foreground="{DynamicResource Ink}" CaretBrush="{DynamicResource Ink}" BorderBrush="{DynamicResource FieldLine}" ToolTip="访问口令"/>
+                <PasswordBox x:Name="RepeatPassword" Padding="8" Margin="10,0,0,0" MaxLength="128" Background="{DynamicResource FieldFill}" Foreground="{DynamicResource Ink}" CaretBrush="{DynamicResource Ink}" BorderBrush="{DynamicResource FieldLine}" ToolTip="再次输入口令"/>
+              </UniformGrid>
+              <TextBlock Text="在两栏中输入相同的口令。" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
+            </StackPanel>
+            <Button HorizontalAlignment="Left" Style="{StaticResource Primary}" x:Name="SaveButton" Content="保存并启动" Margin="0,14,0,0" Click="Save_Click"/>
+          </StackPanel>
+        </Border>
+        <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
+          <StackPanel>
+            <DockPanel Margin="0,0,0,12">
+              <TextBlock Style="{StaticResource Hint}" Text="即时生效" DockPanel.Dock="Right"/>
+              <TextBlock Style="{StaticResource Title}" Text="外观主题"/>
+            </DockPanel>
+            <UniformGrid x:Name="ThemeTiles" Columns="2" Margin="0,0,-6,0">
+              <RadioButton GroupName="Theme" Tag="dark" Style="{StaticResource ThemeTile}" Checked="Theme_Checked" AutomationProperties.Name="黑曜深色">
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse Width="14" Height="14" Margin="0,0,8,0" Stroke="#407B8EA9">
+                    <Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#60A5FA" Offset=".49"/><GradientStop Color="#A78BFA" Offset=".51"/></LinearGradientBrush></Ellipse.Fill>
+                  </Ellipse>
+                  <TextBlock Text="黑曜深色"/>
+                </StackPanel>
+              </RadioButton>
+              <RadioButton GroupName="Theme" Tag="mint" Style="{StaticResource ThemeTile}" Checked="Theme_Checked" AutomationProperties.Name="薄荷绿">
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse Width="14" Height="14" Margin="0,0,8,0" Stroke="#407B8EA9">
+                    <Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#58E2C5" Offset=".49"/><GradientStop Color="#389A92" Offset=".51"/></LinearGradientBrush></Ellipse.Fill>
+                  </Ellipse>
+                  <TextBlock Text="薄荷绿"/>
+                </StackPanel>
+              </RadioButton>
+              <RadioButton GroupName="Theme" Tag="light" Style="{StaticResource ThemeTile}" Checked="Theme_Checked" AutomationProperties.Name="霜白浅色">
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse Width="14" Height="14" Margin="0,0,8,0" Stroke="#407B8EA9">
+                    <Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#F7FBFF" Offset=".49"/><GradientStop Color="#AEC5EA" Offset=".51"/></LinearGradientBrush></Ellipse.Fill>
+                  </Ellipse>
+                  <TextBlock Text="霜白浅色"/>
+                </StackPanel>
+              </RadioButton>
+              <RadioButton GroupName="Theme" Tag="light dark" Style="{StaticResource ThemeTile}" Checked="Theme_Checked" AutomationProperties.Name="跟随系统">
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse Width="14" Height="14" Margin="0,0,8,0" Stroke="#407B8EA9">
+                    <Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#F5F8FC" Offset=".49"/><GradientStop Color="#334155" Offset=".51"/></LinearGradientBrush></Ellipse.Fill>
+                  </Ellipse>
+                  <TextBlock Text="跟随系统"/>
+                </StackPanel>
+              </RadioButton>
+            </UniformGrid>
+            <Border BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}" Margin="0,10,0,0" Padding="0,14,0,0">
+              <TextBlock Style="{StaticResource Title}" Text="本机管理" Margin="0,0,0,10"/>
+            </Border>
+            <TextBlock x:Name="LoginCount" TextWrapping="Wrap" Margin="0,0,0,6"/>
+            <TextBlock Text="只统计有效的持久登录，不含本机工作台。设备可能处于离线状态。" Style="{StaticResource Hint}" TextWrapping="Wrap" LineHeight="21"/>
+            <WrapPanel Margin="0,10,0,8">
+              <Button Content="注销所有设备" x:Name="RevokeButton" Click="Revoke_Click" Foreground="{DynamicResource Danger}" Margin="0,0,8,6"/>
+              <Button Content="重连隧道" x:Name="ReconnectButton" Click="Reconnect_Click" Margin="0,0,0,6"/>
+            </WrapPanel>
+            <Border BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}" Padding="0,16,0,0">
+              <StackPanel>
+                <TextBlock Text="本地数据"/>
+                <TextBlock Text="包含登录凭据和会话，请勿分享或提交到仓库。" Style="{StaticResource Hint}" TextWrapping="Wrap" LineHeight="21" Margin="0,6,0,10"/>
+                <Button HorizontalAlignment="Left" Click="Folder_Click" Content="打开数据目录"/>
+              </StackPanel>
+            </Border>
+            <Border BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}" Margin="0,14,0,0" Padding="0,12,0,0">
+              <StackPanel>
+                <TextBlock Text="关闭窗口会保留托盘图标，退出会停止本机网关。" Style="{StaticResource Hint}" TextWrapping="Wrap" LineHeight="21"/>
+                <Button HorizontalAlignment="Left" Content="退出 AgyPocket" Margin="0,10,0,0" Click="Exit_Click"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Border>
+      </Grid>
+    </ScrollViewer>
+    <DockPanel Grid.Row="2" Margin="30,0,30,0">
+      <TextBlock DockPanel.Dock="Right" Text="AgyPocket   3.0.0-beta.1" Foreground="{DynamicResource Footer}" FontSize="12"/>
+      <TextBlock x:Name="Feedback" Style="{StaticResource Hint}" TextTrimming="CharacterEllipsis" Margin="0,0,10,0"/>
+    </DockPanel>
+  </Grid>
+</Window>

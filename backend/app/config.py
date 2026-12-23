@@ -7,6 +7,9 @@ import os
 import secrets
 import shutil
 import socket
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -71,6 +74,13 @@ class SettingsModel(BaseModel):
     screen_quality: int = Field(default=65, ge=20, le=95)
     screen_scale: float = Field(default=0.75, ge=0.25, le=1.0)
     agy_path: str = ""
+    # Local administrator settings only. Never accept an executable via the phone API.
+    codex_enabled: bool = True
+    codex_path: str = ""
+    codex_transport: Literal["stdio", "proxy", "direct"] = "stdio"
+    # Local opt-in only. Never exposed as a mobile settings mutation.
+    codex_follow_desktop: bool = False
+    codex_sandbox: Literal["read-only", "workspace-write"] = "workspace-write"
 
 
 class AuthStoreModel(BaseModel):
@@ -85,9 +95,26 @@ class AuthStoreModel(BaseModel):
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        last_err: Exception | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.02 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def load_settings() -> SettingsModel:
@@ -154,7 +181,7 @@ def get_backend_runtime_path() -> Path:
     if runtime_override:
         return Path(runtime_override) / "agypocket_backend.json"
     data_override = os.environ.get("AGYPOCKET_DATA_DIR")
-    if data_override:
+    if data_override and os.environ.get("AGYPOCKET_DESKTOP") != "1":
         return Path(data_override) / "runtime" / "agypocket_backend.json"
     return (
         Path.home()
@@ -168,6 +195,14 @@ def get_backend_runtime_path() -> Path:
 
 def publish_backend_runtime(port: int) -> Path:
     path = get_backend_runtime_path()
+    if path.exists():
+        import psutil
+        try:
+            owner = int(json.loads(path.read_text(encoding="utf-8"))["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            raise RuntimeError("无法核验反重力桥接文件的归属，已停止启动。") from None
+        if owner != os.getpid() and psutil.pid_exists(owner):
+            raise RuntimeError("已有网关在使用反重力桥接文件。请先关闭原网关或指定独立运行目录。")
     payload = {
         "port": int(port),
         "secret": get_or_create_hook_secret(),
@@ -180,7 +215,7 @@ def publish_backend_runtime(port: int) -> Path:
 def clear_backend_runtime() -> None:
     path = get_backend_runtime_path()
     try:
-        if path.exists():
+        if path.exists() and json.loads(path.read_text(encoding="utf-8")).get("pid") == os.getpid():
             path.unlink()
     except Exception:
         pass

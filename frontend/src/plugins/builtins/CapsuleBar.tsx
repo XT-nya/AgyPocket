@@ -183,9 +183,10 @@ export function CapsuleBar({
             type="button"
             onClick={onAbort}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-rose-500/25 border border-rose-400/50 text-rose-200 font-medium text-[11px] active:scale-95 transition"
+            title="暂停当前任务"
           >
             <Square className="w-2.5 h-2.5 fill-current" />
-            <span>停止</span>
+            <span>暂停</span>
           </button>
         )}
       </div>

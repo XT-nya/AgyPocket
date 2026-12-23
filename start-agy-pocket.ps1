@@ -13,17 +13,17 @@ $LogOut = Join-Path $Root "backend.stdout.log"
 $LogErr = Join-Path $Root "backend.stderr.log"
 
 Write-Host "=====================================================" -ForegroundColor Cyan
-Write-Host "       AgyPocket · 反重力随身远程终端启动器" -ForegroundColor Cyan
+Write-Host "       AgyPocket · 反重力与 Codex 双工作台" -ForegroundColor Cyan
 Write-Host "=====================================================" -ForegroundColor Cyan
 
 if (-not (Test-Path $VenvPy)) {
     Write-Host "[错误] 未找到 Python 虚拟环境: $VenvPy" -ForegroundColor Red
-    Write-Host "请先运行: python -m venv backend\.venv && .\backend\.venv\Scripts\pip.exe install -r backend\requirements.txt" -ForegroundColor Yellow
+    Write-Host "请先运行: python -m venv backend\.venv，再执行 .\backend\.venv\Scripts\pip.exe install -r backend\requirements.txt" -ForegroundColor Yellow
     Pause
     exit 1
 }
 if (-not (Test-Path $FrontendIndex)) {
-    Write-Host "[错误] 前端尚未构建，请先在 frontend 目录执行 npm install && npm run build" -ForegroundColor Red
+    Write-Host "[错误] 前端尚未构建，请先在 frontend 目录执行 npm ci，再执行 npm run build" -ForegroundColor Red
     Pause
     exit 1
 }
@@ -136,9 +136,16 @@ if (-not (Test-Path $agyExe)) {
 if ($agyExe) {
     Write-Host "[检查] 已检测到官方 agy CLI: $agyExe" -ForegroundColor DarkGray
 } else {
-    Write-Host "[提示] 未检测到官方 agy CLI，Tab 2 电脑遥控可正常使用，Tab 1 对话需先安装 agy。" -ForegroundColor Yellow
+    Write-Host "[提示] 未检测到官方 agy CLI，Codex 与电脑遥控仍可使用，反重力对话需先安装 agy。" -ForegroundColor Yellow
 }
 
+# Keep relative overrides identical in this launcher and the backend child.
+if ($env:AGYPOCKET_RUNTIME_DIR) {
+    $env:AGYPOCKET_RUNTIME_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:AGYPOCKET_RUNTIME_DIR)
+}
+if ($env:AGYPOCKET_DATA_DIR) {
+    $env:AGYPOCKET_DATA_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:AGYPOCKET_DATA_DIR)
+}
 $env:PYTHONPATH = $BackendDir
 $InitInfo = & $VenvPy -c "
 import json
@@ -158,7 +165,83 @@ print(json.dumps({
 }))
 " | ConvertFrom-Json
 
+if ($LASTEXITCODE -ne 0 -or -not $InitInfo.port) { throw "无法加载本目录的网关配置。" }
 $Port = [int]$InitInfo.port
+
+# Validate the actual Windows listener. A version or a public /health response
+# cannot distinguish two clones. Never emit the runtime file or its secret.
+function Get-AgyPocketGateway {
+    param([switch]$CheckRuntime)
+    $probe = @'
+import json, re, sys
+from pathlib import Path
+import psutil
+
+def inspect():
+    port = int(sys.argv[1])
+    listeners = [c for c in psutil.net_connections(kind='tcp')
+                 if c.status == psutil.CONN_LISTEN and c.laddr.port == port]
+    owners = {c.pid for c in listeners}
+    if sys.argv[3] == 'True':
+        from app.config import get_backend_runtime_path
+        path = get_backend_runtime_path()
+        try:
+            with path.open(encoding='utf-8') as stream:
+                registered = int(json.load(stream)['pid'])
+            if registered <= 0 or (psutil.pid_exists(registered) and registered not in owners):
+                sys.exit(12)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            sys.exit(12)
+    if not owners:
+        return None
+    if len(owners) != 1 or not next(iter(owners)):
+        sys.exit(11)
+    proc = psutil.Process(next(iter(owners)))
+    if (not re.fullmatch(r'python(?:w|[0-9.]+)?\.exe', proc.name(), re.I)
+            or proc.cmdline()[1:4] != ['-m', 'uvicorn', 'app.main:app']
+            or not Path(proc.cwd()).samefile(sys.argv[2])):
+        sys.exit(11)
+    return {'pid': proc.pid, 'born': proc.create_time(),
+            'lan': any(c.laddr.ip in ('0.0.0.0', '::') for c in listeners)}
+
+try:
+    print(json.dumps(inspect()))
+except Exception:
+    sys.exit(11)
+'@
+    $result = & $VenvPy -c $probe $Port $BackendDir ($CheckRuntime.IsPresent.ToString())
+    if ($LASTEXITCODE -eq 12) {
+        throw "反重力桥接运行文件已被其他实例占用或无法核验。请先从原启动器退出该实例，或为独立测试指定 AGYPOCKET_RUNTIME_DIR 和不同端口。"
+    }
+    if ($LASTEXITCODE -ne 0 -or -not $result) {
+        throw "端口 $Port 被其他程序占用或无法确认属于当前目录。请从原启动器退出占用实例，或修改本目录 config\settings.json 的 port。未操作其他实例。"
+    }
+    if ($result -ne 'null') { return ($result | ConvertFrom-Json) }
+}
+
+function Assert-AgyPocketGateway {
+    $current = Get-AgyPocketGateway
+    if (-not $GatewayOwner -or -not $current -or $current.pid -ne $GatewayOwner.pid -or $current.born -ne $GatewayOwner.born) {
+        throw "本目录的网关已停止或端口归属发生变化，已取消操作。"
+    }
+}
+
+function Invoke-AgyPocketApi {
+    param([string]$Path, [string]$Method = 'Get', [int]$TimeoutSec = 3)
+    Assert-AgyPocketGateway
+    Invoke-RestMethod -Uri "$BaseLocal$Path" -Method $Method -TimeoutSec $TimeoutSec -MaximumRedirection 0 -ErrorAction Stop
+}
+
+function Stop-AgyPocketGateway {
+    try { Invoke-AgyPocketApi -Path '/api/tunnel/kill' -Method Post -TimeoutSec 2 | Out-Null } catch {}
+    Assert-AgyPocketGateway
+    Stop-ProcessTreeSafe -TargetPid $GatewayOwner.pid
+}
+
+# Refuse collisions before asking for credentials or changing settings.
+Get-AgyPocketGateway -CheckRuntime | Out-Null
 $ExpectedVersion = [string]$InitInfo.app_version
 $TunnelMode = [string]$InitInfo.tunnel_mode
 $ExternalUrl = ([string]$InitInfo.external_public_url).Trim().TrimEnd('/')
@@ -252,59 +335,12 @@ $NeedLanBind = ($TunnelMode -eq "external") -and ($ExternalUrl -match '^https?:/
 $ListenHost = if ($NeedLanBind) { "0.0.0.0" } else { "127.0.0.1" }
 
 $ServerProc = $null
-$ServerActualPid = $null
+$GatewayOwner = $null
 $StartedOwnServer = $false
 $ReusedExisting = $false
 $ReachedInteractive = $false
 $ExplicitShutdown = $false
 $BaseLocal = "http://127.0.0.1:$Port"
-
-function Get-PortListenerPids {
-    param([int]$TargetPort)
-    $pidSet = New-Object System.Collections.Generic.HashSet[int]
-    $usedNetTcp = $false
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = "SilentlyContinue"
-    try {
-        if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
-            $conns = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction Stop
-            $usedNetTcp = $true
-            foreach ($c in $conns) {
-                if ($c -and $c.OwningProcess -gt 0) {
-                    [void]$pidSet.Add([int]$c.OwningProcess)
-                }
-            }
-        }
-    } catch {
-        if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $_.Exception.Message -match 'No MSFT_NetTCPConnection objects found|找不到任何匹配的 MSFT_NetTCPConnection') {
-            $usedNetTcp = $true
-        } else {
-            $usedNetTcp = $false
-        }
-    } finally {
-        $ErrorActionPreference = $prevPref
-    }
-    if (-not $usedNetTcp) {
-        $prevPref2 = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $lines = & netstat.exe -ano -p TCP 2>$null
-            foreach ($line in $lines) {
-                if ($line -match "^\s*TCP\s+\S+:$TargetPort\s+\S+\s+LISTENING\s+(\d+)\s*$") {
-                    $procId = [int]$Matches[1]
-                    if ($procId -gt 0) {
-                        [void]$pidSet.Add($procId)
-                    }
-                }
-            }
-        } catch {} finally {
-            $ErrorActionPreference = $prevPref2
-        }
-    }
-    if ($pidSet.Count -gt 0) {
-        $pidSet | Sort-Object
-    }
-}
 
 function Stop-ProcessTreeSafe {
     param([int]$TargetPid)
@@ -318,97 +354,10 @@ function Stop-ProcessTreeSafe {
     }
 }
 
-function Clear-StalePortOwner {
-    param(
-        [int]$TargetPort,
-        [string]$LocalBaseUrl
-    )
-    $listenerPids = @(Get-PortListenerPids -TargetPort $TargetPort)
-    if ($listenerPids.Count -eq 0) {
-        return
-    }
-
-    $healthIsAgyPocket = $false
-    $prevHealthPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $h = Invoke-RestMethod -Uri "$LocalBaseUrl/api/health" -TimeoutSec 2
-        if ($h -and $h.service -eq "agypocket") {
-            $healthIsAgyPocket = $true
-        }
-    } catch {} finally {
-        $ErrorActionPreference = $prevHealthPref
-    }
-
-    $tunnelKilled = $false
-    foreach ($p in $listenerPids) {
-        $proc = $null
-        $parentProc = $null
-        $fallbackProc = $null
-        $prevCimPref = $ErrorActionPreference
-        $ErrorActionPreference = "SilentlyContinue"
-        try {
-            $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction SilentlyContinue
-            if ($proc -and $proc.ParentProcessId -gt 0) {
-                $parentProc = Get-CimInstance Win32_Process -Filter "ProcessId = $($proc.ParentProcessId)" -ErrorAction SilentlyContinue
-            }
-            if (-not $proc) {
-                $fallbackProc = Get-Process -Id $p -ErrorAction SilentlyContinue
-            }
-        } catch {} finally {
-            $ErrorActionPreference = $prevCimPref
-        }
-
-        if (-not $proc -and -not $fallbackProc) {
-            continue
-        }
-
-        $procName = if ($proc -and $proc.Name) { [string]$proc.Name } elseif ($fallbackProc -and $fallbackProc.ProcessName) { [string]$fallbackProc.ProcessName } else { "unknown" }
-        $procCmd = if ($proc -and $proc.CommandLine) { [string]$proc.CommandLine } else { "" }
-        $parentName = if ($parentProc -and $parentProc.Name) { [string]$parentProc.Name } else { "" }
-        $parentCmd = if ($parentProc -and $parentProc.CommandLine) { [string]$parentProc.CommandLine } else { "" }
-
-        $isAgyPocket = ($procCmd -match 'app\.main:app|agy-pocket') -or ($parentCmd -match 'app\.main:app|agy-pocket') -or $healthIsAgyPocket
-        if ($isAgyPocket) {
-            Write-Host "[清理] 检测到旧版 AgyPocket 后台进程 (PID $p) 占用端口 $TargetPort，正在安全终止..." -ForegroundColor Yellow
-            if (-not $tunnelKilled) {
-                $prevKillPref = $ErrorActionPreference
-                $ErrorActionPreference = "Continue"
-                try { Invoke-RestMethod -Uri "$LocalBaseUrl/api/tunnel/kill" -Method Post -TimeoutSec 2 | Out-Null } catch {} finally { $ErrorActionPreference = $prevKillPref }
-                $tunnelKilled = $true
-            }
-            if ($parentProc -and $parentProc.ProcessId -gt 0 -and $parentProc.ProcessId -ne $PID -and ($parentName -match '^python') -and (($parentCmd -match 'app\.main:app|agy-pocket') -or ($procCmd -match 'app\.main:app|agy-pocket'))) {
-                Stop-ProcessTreeSafe -TargetPid ([int]$parentProc.ProcessId)
-            }
-            Stop-ProcessTreeSafe -TargetPid $p
-        } else {
-            Write-Host "[错误] 端口 $TargetPort 已被其他程序占用 ($procName, PID $p)，请先关闭占用程序或修改 config\settings.json 中的 port。" -ForegroundColor Red
-            Pause
-            exit 1
-        }
-    }
-
-    $portCleared = $false
-    for ($i = 0; $i -lt 15; $i++) {
-        $remaining = @(Get-PortListenerPids -TargetPort $TargetPort)
-        if ($remaining.Count -eq 0) {
-            $portCleared = $true
-            break
-        }
-        Start-Sleep -Milliseconds 200
-    }
-    if (-not $portCleared) {
-        $remaining = @(Get-PortListenerPids -TargetPort $TargetPort)
-        Write-Host "[错误] 无法释放端口 $TargetPort（仍被 PID $($remaining -join ', ') 占用），请手动关闭相关进程后重试。" -ForegroundColor Red
-        Pause
-        exit 1
-    }
-}
-
 function Show-PairingAndUrl {
     param([string]$PublicUrl)
     try {
-        $pairResp = Invoke-RestMethod -Uri "$BaseLocal/api/auth/pair-token" -Method Post -TimeoutSec 5
+        $pairResp = Invoke-AgyPocketApi -Path '/api/auth/pair-token' -Method Post -TimeoutSec 5
         $relPath = if ($pairResp.qr_path) { [string]$pairResp.qr_path } else { [string]$pairResp.pair_path }
         $pairFull = "$PublicUrl$relPath"
 
@@ -444,39 +393,28 @@ qr.print_ascii(invert=True)
 }
 
 try {
-    $reusableHealth = $null
-    $prevReusePref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $cand = Invoke-RestMethod -Uri "$BaseLocal/api/health" -TimeoutSec 2
-        if ($cand -and $cand.ok -and $cand.service -eq "agypocket" -and $cand.version -eq $ExpectedVersion) {
-            $reusableHealth = $cand
+    $GatewayOwner = Get-AgyPocketGateway -CheckRuntime
+    if ($GatewayOwner) {
+        $health = Invoke-AgyPocketApi -Path '/api/health' -TimeoutSec 2
+        if (-not $health.ok -or $health.service -ne "agypocket" -or $health.pid -ne $GatewayOwner.pid) {
+            throw "端口 $Port 的健康信息与本目录的网关进程不符，已取消启动。"
         }
-    } catch {} finally {
-        $ErrorActionPreference = $prevReusePref
-    }
-
-    if ($reusableHealth) {
-        $bindOk = $true
-        if ($NeedLanBind) {
-            $bindOk = $false
-            try {
-                $boundAny = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
-                    Where-Object { $_.LocalAddress -eq "0.0.0.0" -or $_.LocalAddress -eq "::" }
-                if ($boundAny) { $bindOk = $true }
-            } catch {}
-        }
-        if ($bindOk) {
+        if ($health.version -eq $ExpectedVersion -and (-not $NeedLanBind -or $GatewayOwner.lan)) {
             $ReusedExisting = $true
             $StartedOwnServer = $true
-            if ($reusableHealth.pid) { $ServerActualPid = [int]$reusableHealth.pid }
-            Write-Host "[1/3] 检测到同版本 AgyPocket (v$ExpectedVersion, PID $ServerActualPid) 已在后台运行，直接复用！" -ForegroundColor Green
+            $InstanceId = [string]$health.instance_id
+            Write-Host "[1/3] 检测到本目录同版本 AgyPocket (v$ExpectedVersion, PID $($GatewayOwner.pid))，直接复用！" -ForegroundColor Green
         } else {
-            $reusableHealth = $null
+            Write-Host "[检查] 本目录的网关版本或监听范围已变化，正在重启本实例..." -ForegroundColor Yellow
+            Stop-AgyPocketGateway
+            for ($i = 0; $i -lt 15; $i++) {
+                Start-Sleep -Milliseconds 200
+                if (-not (Get-AgyPocketGateway)) { break }
+            }
         }
     }
-    if (-not $reusableHealth) {
-        Clear-StalePortOwner -TargetPort $Port -LocalBaseUrl $BaseLocal
+    if (-not $ReusedExisting) {
+        if (Get-AgyPocketGateway -CheckRuntime) { throw "端口 $Port 仍在使用，已取消启动。" }
 
         Write-Host "[1/3] 启动 AgyPocket 本地安全网关 (${ListenHost}:$Port)..." -ForegroundColor Cyan
         if ($NeedLanBind) {
@@ -509,11 +447,12 @@ try {
                 exit 1
             }
             try {
-                $h = Invoke-RestMethod -Uri "$BaseLocal/api/health" -TimeoutSec 2
-                if ($h.ok -and $h.instance_id -eq $InstanceId) {
+                $h = Invoke-RestMethod -Uri "$BaseLocal/api/health" -TimeoutSec 2 -MaximumRedirection 0
+                if ($h.ok -and $h.service -eq "agypocket" -and $h.instance_id -eq $InstanceId) {
+                    $GatewayOwner = Get-AgyPocketGateway -CheckRuntime
+                    if (-not $GatewayOwner -or $h.pid -ne $GatewayOwner.pid) { continue }
                     $healthy = $true
                     $StartedOwnServer = $true
-                    if ($h.pid) { $ServerActualPid = [int]$h.pid }
                     break
                 }
             } catch {}
@@ -526,11 +465,11 @@ try {
 
     $PublicUrl = ""
     if ($TunnelMode -eq "external" -and $ExternalUrl) {
-        Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/start" -Method Post -TimeoutSec 5 | Out-Null
+        Invoke-AgyPocketApi -Path '/api/tunnel/start' -Method Post -TimeoutSec 5 | Out-Null
         $PublicUrl = $ExternalUrl
         Write-Host "[2/3] 使用外部 / 局域网接入地址: $PublicUrl" -ForegroundColor Green
     } else {
-        $st = Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/status" -TimeoutSec 3
+        $st = Invoke-AgyPocketApi -Path '/api/tunnel/status' -TimeoutSec 3
         $canReuseTunnel = $false
         if ($ReusedExisting -and $st.status -eq "running" -and $st.connected -and $st.public_url) {
             if ($st.metrics_addr) {
@@ -554,15 +493,15 @@ try {
             $needRestart = ($st.status -in @("degraded", "error")) -or ($st.status -eq "running" -and -not $st.connected) -or ($ReusedExisting -and $st.status -eq "running")
             if ($needRestart) {
                 Write-Host "[2/3] 检测到隧道需刷新，正在重建 Cloudflare 隧道..." -ForegroundColor Cyan
-                Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/restart" -Method Post -TimeoutSec 8 | Out-Null
+                Invoke-AgyPocketApi -Path '/api/tunnel/restart' -Method Post -TimeoutSec 8 | Out-Null
             } else {
                 Write-Host "[2/3] 正在启动 Cloudflare 隧道..." -ForegroundColor Cyan
-                Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/start" -Method Post -TimeoutSec 5 | Out-Null
+                Invoke-AgyPocketApi -Path '/api/tunnel/start' -Method Post -TimeoutSec 5 | Out-Null
             }
 
             for ($i = 0; $i -lt 45; $i++) {
                 Start-Sleep -Milliseconds 800
-                $st = Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/status" -TimeoutSec 3
+                $st = Invoke-AgyPocketApi -Path '/api/tunnel/status' -TimeoutSec 3
                 if ($st.public_url) {
                     $PublicUrl = $st.public_url
                     break
@@ -599,8 +538,8 @@ try {
                 $prevLoopPref = $ErrorActionPreference
                 $ErrorActionPreference = "Continue"
                 try {
-                    $chk = Invoke-RestMethod -Uri "$BaseLocal/api/health" -TimeoutSec 2
-                    if ($chk -and $chk.ok) { $stillAlive = $true }
+                    $chk = Invoke-RestMethod -Uri "$BaseLocal/api/health" -TimeoutSec 2 -MaximumRedirection 0
+                    if ($chk.ok -and $chk.pid -eq $GatewayOwner.pid -and $chk.instance_id -eq $InstanceId) { $stillAlive = $true }
                 } catch {} finally {
                     $ErrorActionPreference = $prevLoopPref
                 }
@@ -637,7 +576,7 @@ try {
                             $ExternalUrl = $newExt
                             $PublicUrl = $newExt
                             Save-SettingsFields -Fields @{ tunnel_mode = "external"; external_public_url = $ExternalUrl }
-                            try { Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/start" -Method Post -TimeoutSec 5 | Out-Null } catch {}
+                            try { Invoke-AgyPocketApi -Path '/api/tunnel/start' -Method Post -TimeoutSec 5 | Out-Null } catch {}
                             Write-Host "[完成] 已更新接入地址为 $PublicUrl，正在刷新二维码..." -ForegroundColor Green
                             if ($newExt -match '^https?://(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|100\.)' -and $ListenHost -eq "127.0.0.1") {
                                 Write-Host "[提示] 当前服务仅监听 127.0.0.1，如需局域网直连请按 [Q] 退出后重新打开启动器。" -ForegroundColor Yellow
@@ -655,11 +594,11 @@ try {
                     } else {
                         Write-Host "`n[操作] 正在强制重建隧道..." -ForegroundColor Cyan
                         try {
-                            Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/restart" -Method Post -TimeoutSec 8 | Out-Null
+                            Invoke-AgyPocketApi -Path '/api/tunnel/restart' -Method Post -TimeoutSec 8 | Out-Null
                             $newUrl = ""
                             for ($j = 0; $j -lt 35; $j++) {
                                 Start-Sleep -Milliseconds 800
-                                $st2 = Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/status" -TimeoutSec 3
+                                $st2 = Invoke-AgyPocketApi -Path '/api/tunnel/status' -TimeoutSec 3
                                 if ($st2.public_url) { $newUrl = $st2.public_url; break }
                                 if ($st2.status -eq "error") { throw "隧道重建失败: $($st2.last_error)" }
                             }
@@ -672,7 +611,7 @@ try {
                     }
                 }
                 "K" {
-                    Invoke-RestMethod -Uri "$BaseLocal/api/auth/revoke-all" -Method Post -TimeoutSec 3 | Out-Null
+                    Invoke-AgyPocketApi -Path '/api/auth/revoke-all' -Method Post -TimeoutSec 3 | Out-Null
                     Write-Host "`n[安全] 已强制注销所有手机设备会话！" -ForegroundColor Yellow
                 }
                 "Q" {
@@ -688,21 +627,15 @@ try {
 }
 finally {
     $shouldTearDown = $ExplicitShutdown -or (-not $ReachedInteractive -and -not $ReusedExisting)
-    if ($shouldTearDown) {
-        Write-Host "正在清理隧道与本地服务..." -ForegroundColor DarkGray
+    if ($shouldTearDown -and ($StartedOwnServer -or $ServerProc)) {
         if ($StartedOwnServer) {
-            $prevKillPref = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            try { Invoke-RestMethod -Uri "$BaseLocal/api/tunnel/kill" -Method Post -TimeoutSec 2 | Out-Null } catch {} finally { $ErrorActionPreference = $prevKillPref }
-        }
-        if ($ServerProc) {
+            Stop-AgyPocketGateway
+            Write-Host "已停止本目录的网关与隧道。" -ForegroundColor Green
+        } elseif ($ServerProc -and -not $ServerProc.HasExited) {
+            # The child did not finish startup. Only the process we launched can be stopped.
             Stop-ProcessTreeSafe -TargetPid $ServerProc.Id
         }
-        if ($ServerActualPid -and ((-not $ServerProc) -or ($ServerActualPid -ne $ServerProc.Id))) {
-            Stop-ProcessTreeSafe -TargetPid $ServerActualPid
-        }
-        Write-Host "已彻底停止后台服务与隧道。" -ForegroundColor Green
-    } else {
+    } elseif ($ReachedInteractive -and -not $ExplicitShutdown) {
         Write-Host "后台服务保持常驻运行。" -ForegroundColor DarkGray
     }
 }

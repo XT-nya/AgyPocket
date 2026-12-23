@@ -25,6 +25,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $PluginDest "sidecars\bridg
 
 Copy-Item -Path (Join-Path $PluginSrc "plugin.json") -Destination (Join-Path $PluginDest "plugin.json") -Force
 Copy-Item -Path (Join-Path $PluginSrc "hooks\hook_relay.mjs") -Destination (Join-Path $PluginDest "hooks\hook_relay.mjs") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "plugin\pre_invocation.mjs") -Destination (Join-Path $PluginDest "hooks\pre_invocation.mjs") -Force
 Copy-Item -Path (Join-Path $PluginSrc "sidecars\bridge\sidecar.json") -Destination (Join-Path $PluginDest "sidecars\bridge\sidecar.json") -Force
 Copy-Item -Path (Join-Path $PluginSrc "sidecars\bridge\server.mjs") -Destination (Join-Path $PluginDest "sidecars\bridge\server.mjs") -Force
 
@@ -47,6 +48,7 @@ const nodeBin = /\s/.test(nodeExeRaw) ? `"${nodeExeRaw}"` : nodeExeRaw;
 
 const hookScriptRaw = path.join(pluginDest, 'hooks', 'hook_relay.mjs').replace(/\\/g, '/');
 const quotedHook = /\s/.test(hookScriptRaw) ? `"${hookScriptRaw}"` : hookScriptRaw;
+const invocationHook = path.join(pluginDest, 'hooks', 'pre_invocation.mjs').replace(/\\/g, '/');
 
 const hooksPayload = {
   'agy-pocket-bridge-hooks': {
@@ -77,7 +79,7 @@ const hooksPayload = {
     PreInvocation: [
       {
         type: 'command',
-        command: `${nodeBin} ${quotedHook} PreInvocation`,
+        command: `${nodeBin} "${invocationHook}" PreInvocation`,
         timeout: 5,
       },
     ],

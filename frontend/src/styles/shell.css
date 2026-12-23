@@ -1,0 +1,409 @@
+/* Shared navigation and first-run setup */
+:where(button:enabled) { cursor: pointer; }
+:where(button, a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.pocket-header {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  flex: none;
+  padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-glass);
+}
+.pocket-brand, .pocket-tabs, .pocket-settings, .pocket-tabs button,
+.pocket-action, .pocket-login footer div, .pocket-login footer button,
+.agy-welcome-model, .agy-suggestions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+.pocket-mark { width: 30px; color: var(--accent); flex: none; }
+.pocket-themes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.pocket-themes button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-glass);
+  font-weight: 560;
+  color: var(--text-main);
+}
+.pocket-themes button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.pocket-themes svg { margin-inline-start: auto; flex-shrink: 0; }
+.pocket-themes span {
+  flex: 0 0 19px;
+  height: 19px;
+  border-radius: 50%;
+  border: 1px solid rgb(148 163 184 / 50%);
+}
+.pocket-themes [data-swatch="dark"] { background: linear-gradient(135deg,#090b10 40%,#60a5fa 55%,#a78bfa); }
+.pocket-themes [data-swatch="mint"] { background: linear-gradient(135deg,#0b111a 40%,#53dfc3 55%,#85cbef); }
+.pocket-themes [data-swatch="light"] { background: linear-gradient(135deg,#fff 45%,#c5dcff 60%,#92b0fb); }
+.pocket-themes [data-swatch="light dark"] { background: linear-gradient(115deg,#eef2f8 50%,#121620 50%); }
+@media (max-width: 359px) {
+  .pocket-themes button { padding-inline: 6px; gap: 5px; }
+  .pocket-themes span { flex-basis: 16px; height: 16px; }
+}
+.pocket-brand {
+  justify-self: start;
+  font-size: 17px;
+  font-weight: 670;
+  letter-spacing: -.04em;
+}
+.pocket-settings {
+  justify-self: end;
+  color: var(--text-muted);
+  border-radius: 12px;
+  width: 40px;
+  height: 40px;
+}
+.pocket-tabs {
+  background: var(--bg-glass);
+  border: 1px solid var(--border-glass);
+  padding: 3px;
+  gap: 2px;
+  border-radius: 15px;
+}
+.pocket-tabs button {
+  position: relative;
+  flex: 1 0 auto;
+  height: 36px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 560;
+  padding-inline: 17px;
+  border-radius: 11px;
+  transition: color .16s ease, background-color .16s ease;
+}
+.pocket-tabs button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-soft);
+}
+.pocket-tabs button[aria-pressed="true"] svg { stroke-width: 2.3; }
+.pocket-badge {
+  position: absolute;
+  top: -6px;
+  right: -2px;
+  min-width: 17px;
+  line-height: 17px;
+  padding: 0 3px;
+  border-radius: 99px;
+  background: #ffca7b;
+  color: #37250c;
+  font-size: 10px;
+  font-weight: 750;
+}
+.pocket-alerts { flex: none; }
+.pocket-alerts button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 7px;
+  min-height: 39px;
+  color: var(--warning);
+  background: rgb(237 157 42 / 10%);
+  border-bottom: 1px solid rgb(237 157 42 / 23%);
+  padding: 6px max(14px, env(safe-area-inset-right)) 6px max(14px, env(safe-area-inset-left));
+  font-size: 12px;
+}
+.pocket-alerts button > :not(.truncate) { flex-shrink: 0; }
+.pocket-alerts .truncate { flex: 1; opacity: .85; text-align: left; }
+.pocket-toast {
+  position: fixed;
+  top: calc(68px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(92vw, 34rem);
+  padding: 11px 18px;
+  z-index: 60;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  background: var(--bg-elevated);
+  box-shadow: 0 8px 22px rgb(0 0 0 / 12%);
+  border: 1px solid var(--border-glass);
+  border-radius: 14px;
+  pointer-events: none;
+}
+.pocket-action {
+  padding-inline: 16px;
+  min-height: 48px;
+  border-radius: 13px;
+  color: var(--action-ink);
+  background: var(--action-fill);
+  font-size: 15px;
+  font-weight: 620;
+  transition: transform .16s ease, opacity .16s ease;
+}
+.pocket-action:disabled { opacity: .55; cursor: default; }
+.pocket-connecting, .pocket-login {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 100dvh;
+  padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
+  overflow: auto;
+}
+.pocket-connecting { justify-content: center; gap: 20px; font-size: 14px; }
+.pocket-connecting .pocket-mark { width: 46px; }
+.pocket-login-body {
+  width: min(100%, 348px);
+  margin-block: auto;
+}
+.pocket-login header { text-align: center; margin-bottom: 32px; }
+.pocket-orbit {
+  display: grid;
+  place-items: center;
+  max-width: 320px;
+  margin-inline: auto;
+  color: var(--accent);
+  background: radial-gradient(ellipse closest-side, var(--accent-soft), transparent);
+}
+.pocket-orbit > svg { grid-area: 1 / 1; }
+.pocket-orbit > :first-child { width: 100%; }
+.pocket-orbit .pocket-mark { width: 58px; }
+.pocket-login h1 {
+  font-size: 31px;
+  line-height: 1.12;
+  font-weight: 670;
+  letter-spacing: -.045em;
+  margin-bottom: 12px;
+}
+.pocket-login header p, .pocket-login label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.pocket-login header p { justify-content: center; color: var(--text-muted); overflow-wrap: anywhere; }
+.pocket-login label { font-weight: 560; margin-bottom: 8px; }
+.pocket-login form { display: grid; gap: 19px; }
+.pocket-login input {
+  width: 100%;
+  min-height: 50px;
+  padding-inline: 15px;
+  font-size: 16px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-glass);
+  border-radius: 13px;
+  transition: border-color .18s ease, box-shadow .18s ease;
+}
+.pocket-login input::placeholder { color: var(--text-muted); font-size: 14px; }
+.pocket-login input:focus, .agy-compose-row textarea:focus {
+  outline: 0;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.pocket-pass { position: relative; }
+.pocket-pass input { padding-inline: 42px 48px; }
+.pocket-pass > svg, .pocket-pass button {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+}
+.pocket-pass > svg { left: 15px; pointer-events: none; }
+.pocket-pass button { right: 2px; width: 44px; height: 44px; display: grid; place-items: center; }
+#agy-totp { text-align: center; font-family: ui-monospace, monospace; letter-spacing: .35em; }
+.pocket-login-notice, .pocket-login-error { font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.pocket-login-notice button { width: 100%; margin-top: 20px; }
+.pocket-login-error { color: var(--danger); }
+.pocket-login footer { margin-top: 16px; font-size: 12px; text-align: center; color: var(--text-muted); }
+.pocket-login footer div { margin-top: 10px; }
+.pocket-login footer button { min-height: 44px; border-radius: 12px; padding-inline: 11px; font-size: 13px; }
+.pocket-login footer button svg { color: var(--accent); }
+
+/* Antigravity: retain all original controls, with room for a wide monitor and mobile keyboard. */
+:root[data-theme="mint"] #workspace-chat > div > canvas { opacity: .36; }
+.agy-session-strip {
+  flex: none;
+  min-height: 48px;
+  border-bottom: 1px solid var(--border-glass);
+  background: var(--bg-canvas);
+}
+.agy-session-strip button {
+  min-height: 36px;
+  padding-inline: 8px;
+  background: transparent;
+  border-color: transparent;
+  font-size: 13px;
+}
+.agy-session-strip button > svg { color: var(--accent); width: 17px; height: 17px; }
+.agy-session-strip button > span:first-of-type { font-weight: 580; }
+.agy-session-strip button > span:last-child:not(:first-of-type) { max-width: 16vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agy-welcome {
+  width: min(90%, 336px);
+  margin: auto;
+  text-align: center;
+  padding: 24px 0;
+}
+.agy-orbit { width: 161px; margin: 0 auto 12px; color: var(--accent); }
+.agy-welcome h2 { font-size: 24px; font-weight: 640; letter-spacing: -.04em; line-height: 1.2; }
+.agy-welcome-model {
+  margin: 4px auto 18px;
+  max-width: 100%;
+  min-height: 36px;
+  color: var(--text-muted);
+  font-size: 13px;
+  border-radius: 10px;
+  padding-inline: 12px;
+}
+.agy-welcome-model svg { color: var(--accent); flex: none; }
+.agy-suggestions { display: grid; gap: 8px; }
+.agy-suggestions button {
+  gap: 10px;
+  min-height: 46px;
+  padding: 8px 14px;
+  font-size: 13px;
+  border: 1px solid var(--border-glass);
+  border-radius: 13px;
+  background: var(--bg-glass);
+}
+.agy-suggestions span { text-align: left; flex: 1; }
+.agy-suggestions svg:first-child { color: var(--accent); }
+.agy-suggestions svg:last-child { color: var(--text-muted); }
+#workspace-chat .chat-stream > * { flex: none; }
+#workspace-chat .chat-stream > .justify-end { width: min(100%, 48rem); margin-inline: auto; }
+#workspace-chat .chat-bubble-user { background: var(--accent-soft); border: 1px solid var(--accent-soft); }
+#workspace-chat .chat-bubble-ai { border-color: transparent; }
+#workspace-chat .agy-prose { overflow-wrap: anywhere; }
+#workspace-chat .agy-prose a { color: var(--accent); text-underline-offset: 3px; }
+#workspace-chat .agy-prose :not(pre) > code { background: var(--accent-soft); }
+.agy-composer {
+  width: min(100%, 51rem);
+  margin-inline: auto;
+  border: 0;
+  flex: none;
+  padding-top: 10px;
+  background: transparent;
+}
+.agy-composer .prism-rainbow-rail { position: absolute; inset: 0 0 auto; margin: 0; }
+.agy-composer .capsule-shell { border-radius: 13px; }
+:root[data-theme="mint"] .agy-composer .capsule-shell.prism-border::before { display: none; }
+.agy-composer .capsule-shell button { min-height: 29px; }
+.agy-quick {
+  display: grid;
+  grid-template-columns: .93fr 1.18fr 1fr 1fr;
+  gap: 6px;
+}
+.agy-quick button {
+  min-height: 34px;
+  border-radius: 10px;
+  font-size: 12px;
+  background: var(--bg-glass);
+  border: 1px solid var(--border-glass);
+  color: var(--text-muted);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+}
+.agy-quick svg { flex: none; color: var(--accent); }
+.agy-quick button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.agy-compose-row textarea {
+  min-width: 0;
+  background: var(--bg-glass);
+  border-color: var(--border-glass);
+  font-size: 16px;
+  border-radius: 14px;
+  line-height: 24px;
+  field-sizing: content;
+}
+.agy-compose-row textarea::placeholder { font-size: 14px; color: var(--text-muted); }
+.agy-composer button.bg-gradient-to-br {
+  background: var(--action-fill);
+  color: var(--action-ink);
+  box-shadow: none;
+  border-color: transparent;
+}
+.agy-compose-row button { width: 46px; border-radius: 14px; }
+.agy-compose-row button:disabled { opacity: .68; }
+
+@media (max-width: 816px) {
+  .agy-composer { background: var(--bg-canvas); }
+}
+
+@media (hover: hover) {
+  .pocket-settings:hover, .pocket-tabs button[aria-pressed="false"]:hover, .pocket-login footer button:hover,
+  .agy-welcome-model:hover, .agy-suggestions button:hover, .agy-quick button:hover, .agy-session-strip button:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pocket-action:enabled:active, .pocket-tabs button:active, .agy-suggestions button:active { transform: scale(.97); }
+  .pocket-login-body, .agy-welcome { animation: pocket-enter .28s ease-out both; }
+  @keyframes pocket-enter {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+@media (max-width: 650px) {
+  .pocket-header {
+    grid-template-columns: 40px minmax(0, 1fr) 40px;
+    gap: 5px;
+    padding-inline: max(7px, env(safe-area-inset-left)) max(7px, env(safe-area-inset-right));
+  }
+  .pocket-brand { justify-self: center; }
+  .pocket-brand .pocket-mark { width: 26px; }
+  .pocket-brand span { display: none; }
+  .pocket-tabs { width: min(100%, 340px); justify-self: center; }
+  .pocket-tabs button { padding-inline: 4px; gap: 5px; }
+}
+@media (max-width: 374px) {
+  .pocket-header { grid-template-columns: minmax(0, 1fr) 40px; }
+  .pocket-brand { display: none; }
+  .pocket-tabs button { font-size: 12px; }
+  .agy-composer { padding-inline: 8px; }
+  .agy-composer .capsule-shell { padding-inline: 4px; }
+  .agy-composer .capsule-shell button { padding-inline: 5px; gap: 4px; }
+}
+@media (max-height: 600px) {
+  .pocket-login header { margin-bottom: 16px; }
+  .pocket-orbit { max-width: 168px; }
+  .pocket-orbit .pocket-mark { width: 34px; }
+  .pocket-login h1 { font-size: 24px; }
+  .pocket-header { padding-block: max(3px, env(safe-area-inset-top)) 3px; }
+  .agy-welcome { padding-block: 8px; }
+  .agy-welcome > svg { display: none; }
+  .agy-welcome-model { margin: 0 auto 8px; }
+  .agy-suggestions button { min-height: 38px; }
+  .agy-composer { padding-top: 5px; }
+  .agy-composer .capsule-shell { padding-block: 2px; }
+}
+@media (max-height: 480px) {
+  .agy-composer { max-height: 52dvh; overflow-y: auto; }
+}
+.agy-queue-extra {
+  display: inline-flex;
+  gap: .26rem;
+  align-items: center;
+  min-height: 44px;
+  flex: none;
+  color: var(--text-muted);
+  font-size: .78rem;
+}
+.agy-compose-row textarea { min-width: 0; }

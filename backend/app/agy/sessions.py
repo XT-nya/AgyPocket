@@ -60,7 +60,12 @@ def sync_message_status(messages: list[ChatMessage], status: str) -> None:
         if status == "running" and msg is messages[-1] and msg.status == "done":
             msg.status = "streaming"
         elif msg.status in {"running", "streaming"} and (status != "running" or msg is not messages[-1]):
-            msg.status = "error" if status == "error" else "done"
+            if status == "error":
+                msg.status = "error"
+            elif status == "aborted":
+                msg.status = "aborted"
+            else:
+                msg.status = "done"
 
 
 class SessionStore:
@@ -70,14 +75,16 @@ class SessionStore:
     def _path(self):
         return get_data_dir() / "sessions.json"
 
-    def _read_all_unlocked(self) -> list[ChatSession]:
+    def _read_all_unlocked(self, *, strict: bool = False) -> list[ChatSession]:
         path = self._path()
         if not path.exists():
             return []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             sessions = [ChatSession(**item) for item in raw]
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise RuntimeError("会话缓存暂时不可读，已保留原文件。") from exc
             return []
 
         changed = False
@@ -99,10 +106,27 @@ class SessionStore:
     def _write_all_unlocked(self, sessions: list[ChatSession]) -> None:
         path = self._path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
         payload = [s.model_dump() for s in sessions]
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        content = json.dumps(payload, ensure_ascii=False, indent=2)
+        try:
+            tmp.write_text(content, encoding="utf-8")
+            last_err: Exception | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.02 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
     def list_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -231,27 +255,79 @@ class SessionStore:
             self._write_all_unlocked(remaining)
             return True
 
-    def prune_local_sessions(
+    def local_snapshot(
         self,
-        valid_agy_ids: set[str],
-        excluded_agy_ids: set[str] | None = None,
-    ) -> list[str]:
-        """Remove cached antigravity_local sessions that are excluded (subagents/killed) or deleted."""
-        excluded = excluded_agy_ids or set()
+        statuses: dict[str, str] | None = None,
+        excluded: set[str] | None = None,
+        *,
+        prune_missing: bool = False,
+    ) -> tuple[dict[str, ChatSession], list[str]]:
+        """Read once. Apply a completed index scan and any status changes under one lock."""
+        excluded = excluded or set()
         with self._lock:
-            sessions = self._read_all_unlocked()
+            sessions = self._read_all_unlocked(strict=True)
             kept: list[ChatSession] = []
             removed_ids: list[str] = []
+            by_cid: dict[str, ChatSession] = {}
+            changed = False
             for s in sessions:
                 cid = (s.agy_conversation_id or "").strip()
                 if s.source == "antigravity_local" and cid:
-                    if cid in excluded or (valid_agy_ids and cid not in valid_agy_ids):
+                    if cid in excluded or (prune_missing and statuses and cid not in statuses):
                         removed_ids.append(s.id)
                         continue
                 kept.append(s)
-            if removed_ids:
+                if not cid or cid in by_cid:
+                    continue
+                by_cid[cid] = s
+                if statuses and statuses.get(cid) and statuses[cid] != s.app_status:
+                    s.app_status = statuses[cid]
+                    sync_message_status(s.messages, s.app_status)
+                    changed = True
+            if removed_ids or changed:
                 self._write_all_unlocked(kept)
-            return removed_ids
+            return by_cid, removed_ids
+
+    def prune_local_sessions(
+        self, valid_agy_ids: set[str], excluded_agy_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Compatibility helper for callers that only have a list of known IDs."""
+        _, removed = self.local_snapshot(
+            dict.fromkeys(valid_agy_ids, ""), excluded_agy_ids, prune_missing=True,
+        )
+        return removed
+
+    def commit_local_changes(
+        self,
+        before: dict[str, ChatSession],
+        changes: dict[str, ChatSession],
+    ) -> dict[str, ChatSession]:
+        """Merge a batch parsed outside the lock. A newer live edit or deletion wins."""
+        if not changes:
+            return before
+        with self._lock:
+            sessions = self._read_all_unlocked(strict=True)
+            positions: dict[str, int] = {}
+            for i, session in enumerate(sessions):
+                if session.agy_conversation_id:
+                    positions.setdefault(session.agy_conversation_id, i)
+            created = []
+            changed = False
+            for cid, updated in changes.items():
+                pos = positions.get(cid)
+                current = sessions[pos] if pos is not None else None
+                if current != before.get(cid):
+                    continue
+                if pos is None:
+                    created.append(updated)
+                else:
+                    sessions[pos] = updated
+                changed = True
+            if changed:
+                self._write_all_unlocked(created + sessions)
+            result = {cid: sessions[i] for cid, i in positions.items()}
+            result.update((s.agy_conversation_id, s) for s in created)
+            return result
 
     def find_by_agy_conversation_id(self, agy_conv_id: str) -> ChatSession | None:
         if not agy_conv_id:
@@ -262,8 +338,9 @@ class SessionStore:
                     return s
         return None
 
-    def upsert_synced_session(
-        self,
+    @staticmethod
+    def build_synced_session(
+        previous: ChatSession | None,
         agy_conv_id: str,
         title: str,
         workspace_dir: str,
@@ -277,51 +354,45 @@ class SessionStore:
     ) -> ChatSession:
         sync_message_status(messages, app_status)
         now = time.time()
-        settings = load_settings()
-        with self._lock:
-            sessions = self._read_all_unlocked()
-            for idx, s in enumerate(sessions):
-                if s.agy_conversation_id == agy_conv_id:
-                    updated = s.model_copy(
-                        update={
-                            "title": title or s.title,
-                            "project_id": project_id or s.project_id,
-                            "workspace_dir": workspace_dir or s.workspace_dir,
-                            "active_model": active_model or s.active_model or s.model,
-                            "app_status": app_status or s.app_status,
-                            "source": "antigravity_local",
-                            "sync_fingerprint": sync_fingerprint,
-                            "last_synced_at": now,
-                            "step_count": step_count,
-                            "updated_at": updated_at or now,
-                            "messages": messages,
-                        }
-                    )
-                    sessions[idx] = updated
-                    self._write_all_unlocked(sessions)
-                    return updated
-
-            created = ChatSession(
-                id=f"local-{agy_conv_id[:12]}",
-                title=title or f"反重力会话 {agy_conv_id[:8]}",
-                agy_conversation_id=agy_conv_id,
-                project_id=project_id,
-                workspace_dir=workspace_dir or settings.workspace_dir,
-                permission_mode=settings.default_permission_mode,
-                model="",
-                active_model=active_model,
-                app_status=app_status or "idle",
-                source="antigravity_local",
-                sync_fingerprint=sync_fingerprint,
-                last_synced_at=now,
-                step_count=step_count,
-                created_at=updated_at or now,
-                updated_at=updated_at or now,
-                messages=messages,
+        if previous is None:
+            settings = load_settings()
+            previous = ChatSession(
+                id=f"local-{agy_conv_id[:12]}", title=f"反重力会话 {agy_conv_id[:8]}",
+                agy_conversation_id=agy_conv_id, created_at=updated_at or now,
+                workspace_dir=settings.workspace_dir, permission_mode=settings.default_permission_mode,
             )
-            sessions.insert(0, created)
+        return previous.model_copy(update={
+            "title": title or previous.title,
+            "project_id": project_id or previous.project_id,
+            "workspace_dir": workspace_dir or previous.workspace_dir,
+            "active_model": active_model or previous.active_model or previous.model,
+            "app_status": app_status or previous.app_status,
+            "source": "antigravity_local",
+            "sync_fingerprint": sync_fingerprint,
+            "last_synced_at": now,
+            "step_count": step_count,
+            "updated_at": updated_at or now,
+            "messages": messages,
+        })
+
+    def upsert_synced_session(
+        self, agy_conv_id: str, title: str, workspace_dir: str, messages: list[ChatMessage],
+        sync_fingerprint: str, step_count: int, updated_at: float,
+        project_id: str = "", active_model: str = "", app_status: str = "idle",
+    ) -> ChatSession:
+        with self._lock:
+            sessions = self._read_all_unlocked(strict=True)
+            pos = next((i for i, s in enumerate(sessions) if s.agy_conversation_id == agy_conv_id), None)
+            saved = self.build_synced_session(
+                sessions[pos] if pos is not None else None, agy_conv_id, title, workspace_dir, messages,
+                sync_fingerprint, step_count, updated_at, project_id, active_model, app_status,
+            )
+            if pos is None:
+                sessions.insert(0, saved)
+            else:
+                sessions[pos] = saved
             self._write_all_unlocked(sessions)
-            return created
+            return saved
 
 
 session_store = SessionStore()

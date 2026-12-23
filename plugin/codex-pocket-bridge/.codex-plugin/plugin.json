@@ -1,0 +1,10 @@
+{
+  "name": "agypocket-codex",
+  "version": "0.1.0",
+  "description": "Deliver authenticated AgyPocket messages to the current local Codex turn at tool and stop boundaries.",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "AgyPocket · 手机追加",
+    "shortDescription": "从手机补充当前任务，按会话和回合隔离。"
+  }
+}

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request, Response, WebSocket, status
+from starlette.requests import HTTPConnection
 
 from app.config import AuthStoreModel, load_auth_store, save_auth_store, get_data_dir
 
@@ -24,6 +25,17 @@ PAIR_TOKEN_TTL_SECONDS = 120
 
 # Separate persisted registry keeps compatibility with the existing AuthStoreModel.
 _STATE_LOCK = threading.RLock()
+
+# The native workbench has one local login for this gateway lifetime. Reserve a
+# prefix outside the mobile token_urlsafe alphabet and outside legacy migration.
+_DESKTOP_PREFIX = "v2_desktop~"
+_desktop_session: tuple[str, int] | None = None  # id and expiry, guarded by _STATE_LOCK
+
+
+def clear_desktop_session() -> None:
+    global _desktop_session
+    with _STATE_LOCK:
+        _desktop_session = None
 
 
 def _read_state() -> dict:
@@ -59,11 +71,13 @@ def extract_device_token(connection, *, allow_query: bool = False) -> str:
     return ""
 
 
-def authenticated_token(connection, store: AuthStoreModel, *, allow_query: bool = False) -> str:
+def authenticated_token(connection: HTTPConnection, store: AuthStoreModel, *, allow_query: bool = False) -> str:
     if not store.passphrase_hash:
         return ""
     for token in (extract_device_token(connection, allow_query=allow_query),
                   connection.cookies.get(SESSION_COOKIE_NAME, "")):
+        if token.startswith(_DESKTOP_PREFIX) and not is_direct_loopback(connection):
+            continue
         if verify_session_token(token, store):
             return token
     return ""
@@ -106,7 +120,7 @@ def _extract_host_name(host_header: str) -> str:
     return raw.split(":", 1)[0]
 
 
-def is_direct_loopback(request: Request) -> bool:
+def is_direct_loopback(request: HTTPConnection) -> bool:
     """True only when invoked directly on loopback without any proxy/tunnel headers or external Host."""
     client_host = request.client.host if request.client else ""
     if client_host not in {"127.0.0.1", "::1", "localhost"}:
@@ -140,13 +154,17 @@ def _sign_payload(secret: str, payload: str) -> str:
     return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def create_session_token(store: AuthStoreModel, now: int | None = None) -> str:
+def create_session_token(store: AuthStoreModel, now: int | None = None, *, desktop: bool = False) -> str:
+    global _desktop_session
     ts = now if now is not None else int(time.time())
-    session_id = "v2_" + secrets.token_urlsafe(16)
+    session_id = (_DESKTOP_PREFIX if desktop else "v2_") + secrets.token_urlsafe(16)
     payload = f"{session_id}.{ts}.{store.session_version}"
     sig = _sign_payload(store.session_secret, payload)
     token = f"{payload}.{sig}"
     with _STATE_LOCK:
+        if desktop:
+            _desktop_session = (session_id, ts + SESSION_TTL_SECONDS)
+            return token
         data = _read_state()
         data["sessions"] = {k: v for k, v in data["sessions"].items() if v["expires_at"] > ts}
         data["sessions"][session_id] = {"expires_at": ts + SESSION_TTL_SECONDS, "version": store.session_version}
@@ -155,6 +173,7 @@ def create_session_token(store: AuthStoreModel, now: int | None = None) -> str:
 
 
 def verify_session_token(token: str, store: AuthStoreModel, now: int | None = None) -> bool:
+    global _desktop_session
     if not token or not token.isascii() or not store.session_secret:
         return False
     parts = token.split(".")
@@ -178,6 +197,11 @@ def verify_session_token(token: str, store: AuthStoreModel, now: int | None = No
     if not hmac.compare_digest(sig, expected_sig):
         return False
     with _STATE_LOCK:
+        if session_id.startswith(_DESKTOP_PREFIX):
+            if not _desktop_session or _desktop_session[0] != session_id or _desktop_session[1] <= current_ts:
+                return False
+            _desktop_session = (session_id, current_ts + SESSION_TTL_SECONDS)
+            return True
         data = _read_state()
         entry = data["sessions"].get(session_id)
         # Migrate valid cookies issued by versions before the registry existed.
@@ -194,15 +218,18 @@ def verify_session_token(token: str, store: AuthStoreModel, now: int | None = No
     return True
 
 
-def issue_session_cookies(response: Response, request: Request, store: AuthStoreModel, token: str = "") -> str:
+def issue_session_cookies(
+    response: Response, request: Request, store: AuthStoreModel, token: str = "", *, desktop: bool = False,
+) -> str:
     secure = is_https_request(request)
-    session_token = token or create_session_token(store)
+    session_token = token or create_session_token(store, desktop=desktop)
+    max_age = None if session_token.startswith(_DESKTOP_PREFIX) else SESSION_TTL_SECONDS
     request.state.device_token = session_token
     csrf_token = request.cookies.get(CSRF_COOKIE_NAME) or secrets.token_urlsafe(24)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=session_token,
-        max_age=SESSION_TTL_SECONDS,
+        max_age=max_age,
         httponly=True,
         secure=secure,
         samesite="lax",
@@ -211,7 +238,7 @@ def issue_session_cookies(response: Response, request: Request, store: AuthStore
     response.set_cookie(
         key=CSRF_COOKIE_NAME,
         value=csrf_token,
-        max_age=SESSION_TTL_SECONDS,
+        max_age=max_age,
         httponly=False,
         secure=secure,
         samesite="lax",
@@ -222,6 +249,10 @@ def issue_session_cookies(response: Response, request: Request, store: AuthStore
 
 def revoke_device(token: str) -> None:
     with _STATE_LOCK:
+        if token.startswith(_DESKTOP_PREFIX):
+            if _desktop_session and _desktop_session[0] == token.split(".", 1)[0]:
+                clear_desktop_session()
+            return
         data = _read_state()
         entry = data["sessions"].get(token.split(".")[0])
         if entry:
@@ -241,6 +272,7 @@ def revoke_all_sessions() -> AuthStoreModel:
     store.session_version += 1
     save_auth_store(store)
     with _STATE_LOCK:
+        clear_desktop_session()
         _write_state({"sessions": {}, "fixed_pairs": {}})
     return store
 
@@ -328,7 +360,8 @@ def require_authenticated_request(request: Request) -> AuthStoreModel:
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session")
     request.state.auth_token = token
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and not verify_session_token(extract_device_token(request), store):
+    # A valid cookie plus an unrelated or non-local header still requires CSRF.
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and extract_device_token(request) != token:
         csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME, "")
         csrf_header = request.headers.get("X-CSRF-Token", "")
         if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):

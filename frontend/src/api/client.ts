@@ -1,3 +1,5 @@
+import { clearCodexCache } from '../storage/codexCache';
+
 export type PermissionTier = 'auto' | 'full' | 'controlled' | 'readonly';
 export type ApprovalPolicy = 'remote_smart' | 'remote_all' | 'desktop_only';
 export type ApprovalDecision = 'auto_approve' | 'deny' | 'allow';
@@ -18,11 +20,13 @@ export interface AuthStatus {
   device_name?: string;
   connection_mode?: 'fixed' | 'temp';
   device_token?: string | null;
+  codex_cache_scope?: string | null;
   csrf_token?: string | null;
   expires_in?: number;
 }
 
 export interface SettingsData {
+  codex_enabled?: boolean;
   port: number;
   default_permission_mode: PermissionTier;
   approval_policy: ApprovalPolicy;
@@ -191,6 +195,15 @@ export interface ChatMessage {
   status: 'streaming' | 'done' | 'error' | 'aborted';
 }
 
+export interface QueuedMessageItem {
+  id: string;
+  content: string;
+  model?: string;
+  project_id?: string;
+  has_screenshot?: boolean;
+  created_at: number;
+}
+
 export interface SessionSummary {
   id: string;
   title: string;
@@ -202,6 +215,9 @@ export interface SessionSummary {
   active_model?: string;
   app_status?: string;
   running?: boolean;
+  paused?: boolean;
+  sync_seq?: number;
+  queued_count?: number;
   created_at: number;
   updated_at: number;
   message_count: number;
@@ -345,6 +361,7 @@ export function setStoredDeviceToken(token: string | null | undefined): void {
 }
 
 export function clearStoredDeviceToken(): void {
+  void clearCodexCache();
   try {
     localStorage.removeItem(DEVICE_TOKEN_KEY);
   } catch {
@@ -378,7 +395,7 @@ export function isImageMediaHref(href: string, labelHint = ''): boolean {
   return false;
 }
 
-function getCookie(name: string): string {
+export function getCookie(name: string): string {
   const prefix = `${name}=`;
   for (const part of document.cookie.split(';')) {
     const trimmed = part.trim();
@@ -389,7 +406,7 @@ function getCookie(name: string): string {
   return '';
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method || 'GET').toUpperCase();
   const headers = new Headers(init.headers || {});
   if (!headers.has('Content-Type') && init.body && typeof init.body === 'string') {
@@ -413,10 +430,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
 
   if (!res.ok) {
+    if (res.status === 401 && path.startsWith('/api/codex/')) void clearCodexCache();
     let detail = `HTTP ${res.status}`;
     try {
       const json = await res.json();
-      detail = json.detail || detail;
+      detail = typeof json.detail === 'string' ? json.detail : '请求参数有误，请检查输入内容。';
     } catch {
       // ignore non-json error bodies
     }
@@ -552,8 +570,44 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getSession: (id: string) =>
-    request<{ session: SessionDetail; running: boolean; telemetry: ConversationTelemetry | null }>(
-      `/api/sessions/${id}`
+    request<{
+      session: SessionDetail;
+      running: boolean;
+      paused?: boolean;
+      app_status?: string;
+      sync_seq?: number;
+      queued_messages?: QueuedMessageItem[];
+      telemetry: ConversationTelemetry | null;
+    }>(`/api/sessions/${id}`),
+  pauseSession: (id: string) =>
+    request<{ ok: boolean; paused: boolean; sync_seq: number; queued_messages?: QueuedMessageItem[] }>(
+      `/api/sessions/${id}/pause`,
+      { method: 'POST' }
+    ),
+  queueSessionMessage: (
+    id: string,
+    payload: { prompt: string; model?: string; project_id?: string; attach_screenshot?: boolean; queue_id?: string }
+  ) =>
+    request<{
+      ok: boolean;
+      queued: boolean;
+      dispatched?: boolean;
+      item?: QueuedMessageItem;
+      queue: QueuedMessageItem[];
+      sync_seq?: number;
+    }>(`/api/sessions/${id}/queue`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendQueuedNow: (id: string, queueId: string) =>
+    request<{ ok: boolean; dispatched_id?: string; queue: QueuedMessageItem[]; sync_seq?: number }>(
+      `/api/sessions/${id}/queue/${encodeURIComponent(queueId)}/send`,
+      { method: 'POST' }
+    ),
+  cancelQueuedMessage: (id: string, queueId: string) =>
+    request<{ ok: boolean; queue: QueuedMessageItem[]; sync_seq?: number }>(
+      `/api/sessions/${id}/queue/${encodeURIComponent(queueId)}`,
+      { method: 'DELETE' }
     ),
   getSessionTelemetry: (id: string) =>
     request<{ telemetry: ConversationTelemetry | null }>(`/api/sessions/${id}/telemetry`),
@@ -569,14 +623,16 @@ export const api = {
     }),
   deleteSession: (id: string) => request<{ ok: boolean }>(`/api/sessions/${id}`, { method: 'DELETE' }),
 
-  alignLocalSessions: (client_fingerprints: Record<string, string>) =>
+  alignLocalSessions: (client_fingerprints: Record<string, string>, signal?: AbortSignal) =>
     request<AlignLocalResponse>('/api/sync/local/align', {
       method: 'POST',
+      signal,
       body: JSON.stringify({ client_fingerprints }),
     }),
-  pullLocalSessions: (conversation_ids?: string[], client_fingerprints: Record<string, string> = {}) =>
+  pullLocalSessions: (conversation_ids?: string[], client_fingerprints: Record<string, string> = {}, signal?: AbortSignal) =>
     request<PullLocalResponse>('/api/sync/local/pull', {
       method: 'POST',
+      signal,
       body: JSON.stringify({ conversation_ids: conversation_ids ?? null, client_fingerprints }),
     }),
 

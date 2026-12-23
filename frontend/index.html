@@ -3,12 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#090b10" />
     <script>
       try {
-        var s = localStorage.getItem("agypocket-color-scheme") || "dark";
-        document.querySelector('meta[name="color-scheme"]').content = s;
-        document.documentElement.dataset.theme = s === "light" ? "light" : (s === "dark" ? "dark" : "system");
+        var s = localStorage.getItem("agypocket-color-scheme");
+        if (s !== "light" && s !== "mint" && s !== "light dark") s = "dark";
+        var system = s === "light dark";
+        var light = system ? !matchMedia("(prefers-color-scheme: dark)").matches : s === "light";
+        document.documentElement.dataset.theme = system ? "system" : s;
+        document.documentElement.dataset.appearance = light ? "light" : "dark";
+        document.querySelector('meta[name="color-scheme"]').content = s === "mint" ? "dark" : s;
+        document.querySelector('meta[name="theme-color"]').content = light ? "#eef2f8" : s === "mint" ? "#0b111a" : "#090b10";
         var dpRaw = localStorage.getItem("agypocket-display-prefs");
         if (dpRaw) {
           var dp = JSON.parse(dpRaw);
@@ -32,14 +38,13 @@
         }
       } catch (e) {}
     </script>
-    <meta name="theme-color" content="#0a0c12" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
-    <title>AgyPocket · 反重力远程终端</title>
+    <title>AgyPocket · 反重力与 Codex</title>
   </head>
   <body>
     <div id="root"></div>

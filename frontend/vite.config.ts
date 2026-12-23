@@ -17,5 +17,16 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('/node_modules/')) return
+          if (id.includes('/highlight.js/')) return 'syntax'
+          if (/\/(react|react-dom|scheduler)\//.test(id)) return 'react'
+          if (id.includes('/lucide-react/')) return 'icons'
+          return 'markdown'
+        },
+      },
+    },
   },
 })

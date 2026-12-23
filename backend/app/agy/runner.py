@@ -437,6 +437,7 @@ class AgyRunManager:
                 *cmd,
                 cwd=workspace,
                 env=build_agy_subprocess_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

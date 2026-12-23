@@ -1,0 +1,2 @@
+# Stable bytes for the user-reviewed, versioned script on all checkouts.
+plugin/codex-pocket-bridge/hooks/relay.py text eol=lf

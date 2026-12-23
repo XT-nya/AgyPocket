@@ -1,4 +1,5 @@
 export type CanvasBoundaryMode = 'free_margin' | 'edge_snap';
+export type QualityPreset = 'fast' | 'balanced' | 'hd';
 
 export type ToolbarButtonKey =
   | 'left_click'
@@ -15,9 +16,20 @@ export type RapidClickCount = 2 | 3 | 5 | 10;
 
 export interface RemotePrefs {
   canvasBoundaryMode: CanvasBoundaryMode;
+  qualityPreset: QualityPreset;
   toolbarButtons: Record<ToolbarButtonKey, boolean>;
   rapidClickCount: RapidClickCount;
 }
+
+export const QUALITY_PRESET_OPTIONS: Array<{
+  value: QualityPreset;
+  label: string;
+  shortLabel: string;
+}> = [
+  { value: 'fast', label: '流畅省流', shortLabel: '流畅' },
+  { value: 'balanced', label: '均衡清晰', shortLabel: '均衡' },
+  { value: 'hd', label: '原画高清', shortLabel: '高清' },
+];
 
 export const REMOTE_PREFS_STORAGE_KEY = 'agypocket-remote-prefs';
 
@@ -41,6 +53,7 @@ export const RAPID_CLICK_OPTIONS: RapidClickCount[] = [2, 3, 5, 10];
 
 export const DEFAULT_REMOTE_PREFS: RemotePrefs = {
   canvasBoundaryMode: 'free_margin',
+  qualityPreset: 'balanced',
   toolbarButtons: {
     left_click: true,
     double_click: true,
@@ -59,6 +72,11 @@ export function sanitizeRemotePrefs(raw: Partial<RemotePrefs> | null | undefined
   const canvasBoundaryMode: CanvasBoundaryMode =
     raw?.canvasBoundaryMode === 'edge_snap' ? 'edge_snap' : 'free_margin';
 
+  const qualityPreset: QualityPreset =
+    raw?.qualityPreset === 'fast' || raw?.qualityPreset === 'balanced' || raw?.qualityPreset === 'hd'
+      ? raw.qualityPreset
+      : DEFAULT_REMOTE_PREFS.qualityPreset;
+
   const rawButtons = (raw?.toolbarButtons ?? {}) as Partial<Record<ToolbarButtonKey, unknown>>;
   const toolbarButtons = { ...DEFAULT_REMOTE_PREFS.toolbarButtons };
   for (const item of TOOLBAR_BUTTON_ITEMS) {
@@ -74,6 +92,7 @@ export function sanitizeRemotePrefs(raw: Partial<RemotePrefs> | null | undefined
 
   return {
     canvasBoundaryMode,
+    qualityPreset,
     toolbarButtons,
     rapidClickCount,
   };

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -20,11 +21,13 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, W
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import Receive, Scope, Send
 
 from app.agy.approvals import ApprovalDecision, approval_manager
 from app.agy.bridge_client import bridge_client
 from app.agy.live_watcher import live_coordinator
-from app.agy.local_sync import align_local_sessions, pull_local_sessions
+from app.agy.local_sync import IndexUnavailable, align_local_sessions, pull_local_sessions
 from app.agy.media import FORCE_ATTACHMENT_EXTENSIONS, resolve_allowed_media_path
 from app.agy.models_catalog import model_catalog_service
 from app.agy.permissions import list_permission_specs
@@ -32,6 +35,11 @@ from app.agy.projects import list_antigravity_projects, set_bound_project_id
 from app.agy.runner import get_agy_cli_status
 from app.agy.sessions import session_store
 from app.agy.telemetry import read_conversation_telemetry
+from app.codex import routes as codex_routes
+from app.agents import routes as agent_routes
+from app.agents import registry as agent_registry
+from app.codex.service import Service as CodexService
+from app.codex.transport import TransportError
 from app.config import (
     PROJECT_ROOT,
     ApprovalPolicy,
@@ -61,6 +69,7 @@ from app.security.auth import (
     SESSION_TTL_SECONDS,
     authenticated_token,
     PairingTokenStore,
+    clear_desktop_session,
     clear_session_cookies,
     hash_passphrase,
     is_direct_loopback,
@@ -90,6 +99,7 @@ for _logger in ("uvicorn.access", "uvicorn.error"):
 
 WS_HEARTBEAT_SECONDS = 20
 pairing_store = PairingTokenStore()
+desktop_pairing_store = PairingTokenStore(ttl_seconds=30)
 auth_rate_limiter = AuthRateLimiter(max_failures=5, window_seconds=600, lockout_seconds=900)
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
@@ -102,14 +112,52 @@ async def lifespan(_app: FastAPI):
     publish_backend_runtime(settings.port)
     if not session_store.list_sessions():
         session_store.create_session(title="主工作台")
-    yield
-    await live_coordinator.stop_all()
-    clear_backend_runtime()
-    set_prevent_sleep(False)
-    await tunnel_manager.stop()
+    _app.state.codex = CodexService(settings)
+    _app.state.codex_limits = {}
+    _app.state.agent_limits = {}
+    async def prune_agent_history():
+        from app.codex import phone_files, phone_images
+
+        while True:
+            try:
+                await asyncio.to_thread(agent_registry.prune)
+                await asyncio.to_thread(phone_images.prune)
+                await asyncio.to_thread(phone_files.prune)
+            except OSError:
+                pass
+            await asyncio.sleep(3600)
+
+    cleaner = asyncio.create_task(prune_agent_history())
+    try:
+        yield
+    finally:
+        cleaner.cancel()
+        await asyncio.gather(cleaner, return_exceptions=True)
+        clear_desktop_session()
+        desktop_pairing_store.clear_temporary()
+        await _app.state.codex.close()
+        await live_coordinator.stop_all()
+        clear_backend_runtime()
+        set_prevent_sleep(False)
+        await tunnel_manager.stop()
 
 
-app = FastAPI(title="AgyPocket", version="2.2.0", lifespan=lifespan)
+class _SyncCompression(GZipMiddleware):
+    """Only compress desktop sync JSON. Leave interactive streams and media alone."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"].startswith("/api/sync/local/"):
+            await super().__call__(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
+app = FastAPI(title="AgyPocket", version="3.0.0-beta.1", lifespan=lifespan)
+app.add_middleware(_SyncCompression, minimum_size=4096, compresslevel=3)
+app.include_router(codex_routes.api)
+app.include_router(codex_routes.ws)
+app.include_router(agent_routes.api)
+app.add_exception_handler(TransportError, codex_routes.transport_error)
 
 
 @app.middleware("http")
@@ -122,7 +170,7 @@ async def add_security_headers(request: Request, call_next):
     token = getattr(request.state, "auth_token", "")
     if token and response.status_code < 400 and request.url.path not in {"/api/auth/logout", "/api/auth/revoke-all", "/api/auth/renew"}:
         issue_session_cookies(response, request, load_auth_store(), token)
-    if request.url.path.startswith("/api/auth/") or request.url.path == "/pair":
+    if request.url.path.startswith(("/api/auth/", "/api/codex/", "/api/agents", "/api/sync/local/")) or request.url.path == "/pair":
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -185,6 +233,14 @@ class UpdateSessionReq(BaseModel):
 class ForkModelReq(BaseModel):
     model: str = Field(min_length=1)
     prompt: str = ""
+
+
+class QueueMessageReq(BaseModel):
+    prompt: str = Field(min_length=1)
+    model: str = ""
+    project_id: str = ""
+    attach_screenshot: bool = False
+    queue_id: str = ""
 
 
 class DefaultProjectReq(BaseModel):
@@ -272,6 +328,8 @@ def auth_status(request: Request, response: Response) -> dict[str, Any]:
     return {
         "authenticated": authenticated,
         "device_token": token or None,
+        "codex_cache_scope": hashlib.sha256(("cache:" + token).encode()).hexdigest()[:32]
+        if token and settings.codex_enabled else None,
         "csrf_token": csrf,
         "expires_in": SESSION_TTL_SECONDS if token else 0,
         "needs_setup": needs_setup,
@@ -358,20 +416,30 @@ def auth_logout(request: Request, response: Response) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _require_management_access(request: Request) -> None:
+    # The desktop launcher administers its gateway over a private pipe. Scope
+    # flags are set by the local host, never inferred from HTTP client headers.
+    if is_direct_loopback(request):
+        if request.scope.get("agypocket.pipe") is True:
+            return
+        if request.scope.get("agypocket.desktop") is not True and os.environ.get("AGYPOCKET_DESKTOP") != "1":
+            return  # Legacy local script launcher.
+    require_authenticated_request(request)
+
+
 @app.post("/api/auth/revoke-all")
 def auth_revoke_all(request: Request, response: Response) -> dict[str, Any]:
-    if not is_direct_loopback(request):
-        require_authenticated_request(request)
+    _require_management_access(request)
     revoke_all_sessions()
     pairing_store.clear_temporary()
+    desktop_pairing_store.clear_temporary()
     clear_session_cookies(response, request)
     return {"ok": True, "message": "已注销所有已登录设备"}
 
 
 @app.post("/api/auth/pair-token")
 def create_pair_token(request: Request, reset: bool = False) -> dict[str, Any]:
-    if not is_direct_loopback(request):
-        require_authenticated_request(request)
+    _require_management_access(request)
     store = load_auth_store()
     if not store.passphrase_hash:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please configure passphrase first")
@@ -393,7 +461,10 @@ def create_pair_token(request: Request, reset: bool = False) -> dict[str, Any]:
 @app.get("/pair")
 def pair_with_token(request: Request, t: str = Query(default="")) -> Response:
     store = load_auth_store()
-    existing = authenticated_token(request, store)
+    desktop_ticket = t.startswith("desktop-")
+    # Phone bookmarks may reuse an existing login. A workbench ticket must
+    # always be validated and consumed, including on an already signed-in view.
+    existing = "" if desktop_ticket else authenticated_token(request, store)
     if existing:
         redirect = RedirectResponse(url="/", status_code=302)
         issue_session_cookies(redirect, request, store, existing)
@@ -407,7 +478,13 @@ def pair_with_token(request: Request, t: str = Query(default="")) -> Response:
         )
     if not store.passphrase_hash:
         return HTMLResponse(content="<h3>请先在电脑端完成初始化口令设置</h3>", status_code=400)
-    if not pairing_store.consume(t, fixed=load_settings().connection_mode == "fixed"):
+    # Desktop tickets are issued solely over the native child's private pipe.
+    # Never accept them through a LAN address or forwarded tunnel request.
+    if desktop_ticket:
+        valid = is_direct_loopback(request) and desktop_pairing_store.consume(t[8:])
+    else:
+        valid = pairing_store.consume(t, fixed=load_settings().connection_mode == "fixed")
+    if not valid:
         auth_rate_limiter.record_failure(client_ip)
         return HTMLResponse(
             content=(
@@ -422,7 +499,7 @@ def pair_with_token(request: Request, t: str = Query(default="")) -> Response:
         )
     auth_rate_limiter.reset(client_ip)
     redirect = RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
-    issue_session_cookies(redirect, request, store)
+    issue_session_cookies(redirect, request, store, desktop=desktop_ticket)
     return redirect
 
 
@@ -473,7 +550,7 @@ async def get_settings(_store=Depends(require_authenticated_request)) -> dict[st
 
 
 @app.patch("/api/settings")
-def update_settings(req: SettingsPatchReq, _store=Depends(require_authenticated_request)) -> dict[str, Any]:
+async def update_settings(req: SettingsPatchReq, _store=Depends(require_authenticated_request)) -> dict[str, Any]:
     settings = load_settings()
     updates = req.model_dump(exclude_none=True)
     if "workspace_dir" in updates:
@@ -499,6 +576,8 @@ def update_settings(req: SettingsPatchReq, _store=Depends(require_authenticated_
         updates["external_public_url"] = ext_url
     updated = settings.model_copy(update=updates)
     save_settings(updated)
+    if updates.get("approval_policy") == "desktop_only":
+        await app.state.codex.approvals.clear()
     if "prevent_sleep" in updates:
         set_prevent_sleep(updated.prevent_sleep)
     out = updated.model_dump()
@@ -599,6 +678,12 @@ async def internal_hook_pre_tool(
     step_idx_raw = payload.get("stepIdx")
     step_idx = int(step_idx_raw) if isinstance(step_idx_raw, int) else None
 
+    if conv_id and live_coordinator.should_pause_conversation(conv_id):
+        return {
+            "decision": "deny",
+            "reason": "用户已从 AgyPocket 手机端暂停当前任务，请立即停止后续工具调用。",
+        }
+
     if conv_id:
         await live_coordinator.handle_hook_event("PreToolUse", payload)
 
@@ -628,6 +713,8 @@ async def internal_hook_event(
     if isinstance(body, dict):
         event_type = str(body.get("event") or "").strip()
         payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+        if event_type == "PreInvocation":
+            return await live_coordinator.handle_pre_invocation_hook(payload)
         if event_type:
             await live_coordinator.handle_hook_event(event_type, payload)
     return {"ok": True}
@@ -641,7 +728,14 @@ async def internal_hook_event(
 def list_sessions(_store=Depends(require_authenticated_request)) -> dict[str, Any]:
     sessions = session_store.list_sessions()
     for item in sessions:
-        item["running"] = item.get("app_status") == "running"
+        sid = str(item.get("id") or "")
+        paused = live_coordinator.is_paused(sid)
+        if paused and item.get("app_status") == "running":
+            item["app_status"] = "idle"
+        item["running"] = item.get("app_status") == "running" and not paused
+        item["paused"] = paused
+        item["sync_seq"] = live_coordinator.get_sync_seq(sid)
+        item["queued_count"] = len(live_coordinator.get_queue(sid))
     return {"sessions": sessions}
 
 
@@ -664,13 +758,79 @@ def get_session(session_id: str, _store=Depends(require_authenticated_request)) 
     sess = session_store.get_session(session_id)
     if not sess:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    paused = live_coordinator.is_paused(session_id)
+    effective_status = "idle" if (paused and sess.app_status == "running") else sess.app_status
     telemetry = read_conversation_telemetry(sess.agy_conversation_id) if sess.agy_conversation_id else None
+    sess_dict = sess.model_dump()
+    sess_dict["app_status"] = effective_status
     return {
-        "session": sess.model_dump(),
-        "running": sess.app_status == "running",
-        "app_status": sess.app_status,
+        "session": sess_dict,
+        "running": effective_status == "running" and not paused,
+        "paused": paused,
+        "app_status": effective_status,
+        "sync_seq": live_coordinator.get_sync_seq(session_id),
+        "queued_messages": live_coordinator.get_queue(session_id),
         "telemetry": telemetry,
     }
+
+
+@app.post("/api/sessions/{session_id}/pause")
+async def pause_session(session_id: str, _store=Depends(require_authenticated_request)) -> dict[str, Any]:
+    sess = session_store.get_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    return await live_coordinator.request_pause(session_id)
+
+
+@app.post("/api/sessions/{session_id}/queue")
+async def enqueue_session_message(
+    session_id: str,
+    req: QueueMessageReq,
+    _store=Depends(require_authenticated_request),
+) -> dict[str, Any]:
+    sess = session_store.get_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    screenshot_path = None
+    if req.attach_screenshot:
+        saved = save_scratch_screenshot()
+        if saved is not None:
+            screenshot_path = str(saved)
+    return await live_coordinator.queue_message(
+        session_id=session_id,
+        prompt=req.prompt,
+        model_id=req.model,
+        project_id=req.project_id,
+        attach_screenshot_path=screenshot_path,
+        queue_id=req.queue_id,
+    )
+
+
+@app.post("/api/sessions/{session_id}/queue/{queue_id}/send")
+async def send_session_queued_now(
+    session_id: str,
+    queue_id: str,
+    _store=Depends(require_authenticated_request),
+) -> dict[str, Any]:
+    sess = session_store.get_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    res = await live_coordinator.send_queued_now(session_id, queue_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="待发送消息不存在或已发送")
+    return res
+
+
+@app.delete("/api/sessions/{session_id}/queue/{queue_id}")
+async def cancel_session_queued(
+    session_id: str,
+    queue_id: str,
+    _store=Depends(require_authenticated_request),
+) -> dict[str, Any]:
+    sess = session_store.get_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    return await live_coordinator.cancel_queued_message(session_id, queue_id)
 
 
 @app.get("/api/sessions/{session_id}/telemetry")
@@ -728,6 +888,11 @@ def delete_session(session_id: str, _store=Depends(require_authenticated_request
     return {"ok": True}
 
 
+@app.exception_handler(IndexUnavailable)
+async def index_unavailable(_request: Request, _exc: IndexUnavailable) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": "桌面会话索引暂不可读，请稍后重试。"})
+
+
 @app.post("/api/sync/local/align")
 def sync_local_align(
     req: AlignLocalReq,
@@ -757,7 +922,12 @@ def get_local_media(
     if not store.passphrase_hash or not authenticated_token(request, store, allow_query=True):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session")
     try:
-        resolved = resolve_allowed_media_path(path)
+        if path.startswith("codex-image-"):
+            if not load_settings().codex_enabled:
+                raise PermissionError("本机已关闭 Codex。")
+            resolved = request.app.state.codex.media.resolve(path)
+        else:
+            resolved = resolve_allowed_media_path(path)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -768,6 +938,8 @@ def get_local_media(
     mime, _ = mimetypes.guess_type(str(resolved))
     media_type = mime or "application/octet-stream"
     headers = {"Cache-Control": "private, max-age=3600"}
+    if path.startswith("codex-image-"):
+        headers["Cache-Control"] = "private, no-store"
     if download or resolved.suffix.lower() in FORCE_ATTACHMENT_EXTENSIONS:
         encoded_name = quote(resolved.name, safe="")
         headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{encoded_name}"
@@ -887,29 +1059,25 @@ def desktop_emergency_esc(_store=Depends(require_authenticated_request)) -> dict
 
 @app.get("/api/tunnel/status")
 def tunnel_status(request: Request) -> dict[str, Any]:
-    if not is_direct_loopback(request):
-        require_authenticated_request(request)
+    _require_management_access(request)
     return tunnel_manager.get_status()
 
 
 @app.post("/api/tunnel/start")
 async def tunnel_start(request: Request) -> dict[str, Any]:
-    if not is_direct_loopback(request):
-        require_authenticated_request(request)
+    _require_management_access(request)
     return await tunnel_manager.start()
 
 
 @app.post("/api/tunnel/restart")
 async def tunnel_restart(request: Request) -> dict[str, Any]:
-    if not is_direct_loopback(request):
-        require_authenticated_request(request)
+    _require_management_access(request)
     return await tunnel_manager.restart()
 
 
 @app.post("/api/tunnel/kill")
 async def tunnel_kill(request: Request) -> dict[str, Any]:
-    if not is_direct_loopback(request):
-        require_authenticated_request(request)
+    _require_management_access(request)
     return await tunnel_manager.stop()
 
 
@@ -937,7 +1105,14 @@ async def ws_chat(websocket: WebSocket) -> None:
     async def send_snapshot() -> None:
         sessions = await asyncio.to_thread(session_store.list_sessions)
         for session in sessions:
-            session["running"] = session.get("app_status") == "running"
+            sid = str(session.get("id") or "")
+            paused = live_coordinator.is_paused(sid)
+            if paused and session.get("app_status") == "running":
+                session["app_status"] = "idle"
+            session["running"] = session.get("app_status") == "running" and not paused
+            session["paused"] = paused
+            session["sync_seq"] = live_coordinator.get_sync_seq(sid)
+            session["queued_count"] = len(live_coordinator.get_queue(sid))
         await safe_send({"type": "session_snapshot", "sessions": sessions,
                          "running": any(item["running"] for item in sessions)})
 
@@ -976,19 +1151,64 @@ async def ws_chat(websocket: WebSocket) -> None:
                 await send_snapshot()
                 bridge_st = await bridge_client.get_status()
                 await safe_send({"type": "bridge_status", "bridge": bridge_st})
-            elif mtype == "abort":
+            elif mtype in {"abort", "pause"}:
                 sid = str(msg.get("session_id") or "")
                 if sid:
-                    await live_coordinator.stop_watching_session(sid)
+                    await live_coordinator.request_pause(sid)
             elif mtype == "watch_session":
                 sid = str(msg.get("session_id") or "")
                 sess = session_store.get_session(sid) if sid else None
                 if sess:
-                    await safe_send({"type": "session_synced", "session_id": sid,
-                                     "session": sess.model_dump(), "app_status": sess.app_status,
-                                     "running": sess.app_status == "running"})
-                    if sess.agy_conversation_id:
+                    paused = live_coordinator.is_paused(sid)
+                    effective_status = "idle" if (paused and sess.app_status == "running") else sess.app_status
+                    sess_dict = sess.model_dump()
+                    sess_dict["app_status"] = effective_status
+                    await safe_send({
+                        "type": "session_synced",
+                        "session_id": sid,
+                        "session": sess_dict,
+                        "app_status": effective_status,
+                        "running": effective_status == "running" and not paused,
+                        "paused": paused,
+                        "sync_seq": live_coordinator.get_sync_seq(sid),
+                        "queued_messages": live_coordinator.get_queue(sid),
+                    })
+                    if sess.agy_conversation_id and not paused:
                         live_coordinator.ensure_watching(sess.id, sess.agy_conversation_id)
+            elif mtype == "queue_message":
+                sid = str(msg.get("session_id") or "")
+                prompt = str(msg.get("prompt") or "").strip()
+                model_id = str(msg.get("model") or "").strip()
+                project_id = str(msg.get("project_id") or "").strip()
+                attach_screen = bool(msg.get("attach_screenshot", False))
+                qid = str(msg.get("queue_id") or "").strip()
+                if not sid or not prompt:
+                    continue
+                screenshot_path = None
+                if attach_screen:
+                    saved = save_scratch_screenshot()
+                    if saved is not None:
+                        screenshot_path = str(saved)
+                await live_coordinator.queue_message(
+                    session_id=sid,
+                    prompt=prompt,
+                    model_id=model_id,
+                    project_id=project_id,
+                    attach_screenshot_path=screenshot_path,
+                    queue_id=qid,
+                )
+            elif mtype == "send_queued_now":
+                sid = str(msg.get("session_id") or "")
+                qid = str(msg.get("queue_id") or "")
+                if sid and qid:
+                    task = asyncio.create_task(live_coordinator.send_queued_now(sid, qid))
+                    active_tasks.add(task)
+                    task.add_done_callback(active_tasks.discard)
+            elif mtype == "cancel_queued":
+                sid = str(msg.get("session_id") or "")
+                qid = str(msg.get("queue_id") or "")
+                if sid and qid:
+                    await live_coordinator.cancel_queued_message(sid, qid)
             elif mtype == "approval_decide":
                 aid = str(msg.get("approval_id") or "")
                 dec = str(msg.get("decision") or "allow")
@@ -1000,6 +1220,7 @@ async def ws_chat(websocket: WebSocket) -> None:
                 model_id = str(msg.get("model") or "").strip()
                 project_id = str(msg.get("project_id") or "").strip()
                 attach_screen = bool(msg.get("attach_screenshot", False))
+                inject_live = bool(msg.get("inject_live", False))
                 if not prompt:
                     continue
                 screenshot_path = None
@@ -1014,6 +1235,7 @@ async def ws_chat(websocket: WebSocket) -> None:
                         model_id=model_id,
                         project_id=project_id,
                         attach_screenshot_path=screenshot_path,
+                        inject_live=inject_live,
                     )
                 )
                 active_tasks.add(task)
@@ -1049,8 +1271,10 @@ async def ws_desktop(websocket: WebSocket) -> None:
     await websocket.accept()
 
     settings = load_settings()
+    raw_preset = str(websocket.query_params.get("preset") or "balanced").strip().lower()
+    initial_preset = raw_preset if raw_preset in {"fast", "balanced", "hd"} else "balanced"
     state = {
-        "preset": "balanced",
+        "preset": initial_preset,
         "fps": settings.screen_fps,
         "monitor_index": 1,
         "paused": False,

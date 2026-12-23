@@ -17,5 +17,10 @@
   "screen_fps": 2,
   "screen_quality": 65,
   "screen_scale": 0.75,
-  "agy_path": ""
+  "agy_path": "",
+  "codex_enabled": true,
+  "codex_path": "",
+  "codex_transport": "stdio",
+  "codex_follow_desktop": false,
+  "codex_sandbox": "workspace-write"
 }

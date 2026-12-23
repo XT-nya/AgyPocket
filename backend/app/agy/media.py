@@ -216,7 +216,7 @@ def get_allowed_media_roots() -> list[Path]:
 
 def is_denied_sensitive_path(resolved: Path) -> bool:
     """Reject AgyPocket secrets/config files, databases, env files, and private keys."""
-    for cfg_root in (PROJECT_ROOT / "config", get_data_dir() / "runtime"):
+    for cfg_root in (PROJECT_ROOT / "config", get_data_dir() / "runtime", get_data_dir() / "agents" / "phone-files"):
         try:
             if resolved.is_relative_to(cfg_root.resolve()):
                 if cfg_root == PROJECT_ROOT / "config" and resolved.is_relative_to(cfg_root.resolve() / "scratch"):

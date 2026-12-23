@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { MessageSquareCode, MonitorSmartphone, Settings2, ShieldAlert } from 'lucide-react';
+import { Component, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CodexCache } from './storage/codexCache';
+import { Cable, ChevronRight, Monitor, Orbit, RotateCw, Settings2, ShieldAlert, SquareTerminal } from 'lucide-react';
 import {
   api,
   type ApprovalPolicy,
@@ -13,9 +14,15 @@ import {
   type SettingsData,
 } from './api/client';
 import { ChatWorkbench } from './pages/ChatWorkbench';
+import { AgentWorkbench } from './pages/AgentWorkbench';
+import { useDesktopSelection } from './utils/desktopSelection';
+import { agentApi, type AgentLink } from './api/agents';
+import type { RemoteDraft } from './api/codex';
+import { CodexWorkbench } from './pages/CodexWorkbench';
 import { DesktopRemote } from './pages/DesktopRemote';
-import { LockScreen } from './pages/LockScreen';
-import { SettingsDrawer, type ThemeChoice } from './pages/SettingsDrawer';
+import { LockScreen, PocketMark } from './pages/LockScreen';
+import { SettingsDrawer } from './pages/SettingsDrawer';
+import { isTheme, readInitialTheme, syncTheme, THEME_KEY, type ThemeChoice } from './utils/theme';
 import { UserManualModal } from './components/UserManualModal';
 import {
   applyDisplayPrefs,
@@ -24,6 +31,42 @@ import {
   type DisplayPrefs,
 } from './utils/displayPrefs';
 import { loadRemotePrefs, saveRemotePrefs, type RemotePrefs } from './utils/remotePrefs';
+import './styles/shell.css';
+
+const TABS = [
+  { id: 'chat', label: '反重力', icon: Orbit },
+  { id: 'codex', label: 'Codex', icon: SquareTerminal },
+  { id: 'agents', label: 'Agent', icon: Cable },
+  { id: 'desktop', label: '电脑遥控', icon: Monitor },
+] as const;
+type Tab = (typeof TABS)[number]['id'];
+
+// Keep Antigravity and remote desktop usable if a new Codex event breaks rendering.
+class CodexBoundary extends Component<{ children: ReactNode; onFailure: () => void }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch() { this.props.onFailure(); }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="pocket-connecting" role="alert">
+        <span>Codex 工作台显示异常</span>
+        <button type="button" className="pocket-action" onClick={() => this.setState({ failed: false })}>
+          <RotateCw size={16} /> 重新加载 Codex
+        </button>
+      </div>
+    );
+  }
+}
+
+function lastWorkbench(): Tab {
+  try {
+    return sessionStorage.getItem('agypocket-workbench') === 'codex' ? 'codex' : 'chat';
+  } catch {
+    return 'chat';
+  }
+}
 
 const PERM_CYCLE: PermissionTier[] = ['auto', 'full', 'controlled', 'readonly'];
 const APPROVAL_CYCLE: ApprovalPolicy[] = ['remote_smart', 'remote_all', 'desktop_only'];
@@ -38,18 +81,10 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-function readInitialTheme(): ThemeChoice {
-  try {
-    const saved = localStorage.getItem('agypocket-color-scheme');
-    if (saved === 'light' || saved === 'dark' || saved === 'light dark') return saved;
-  } catch {
-    // ignore storage restriction
-  }
-  return 'dark';
-}
-
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const codexCache = useMemo(() => new CodexCache(auth?.codex_cache_scope || ''), [auth?.codex_cache_scope]);
+  const [connectFailed, setConnectFailed] = useState(false);
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [permissionSpecs, setPermissionSpecs] = useState<PermissionSpec[]>([]);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
@@ -61,8 +96,11 @@ export function App() {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
 
-  const [activeTab, setActiveTab] = useState<'chat' | 'desktop'>('chat');
+  const [codexPending, setCodexPending] = useState(0);
+  const [links, setLinks] = useState<AgentLink[]>([]);
+  const [activeTab, setActiveTab] = useState<Tab>(lastWorkbench);
   const [desktopFullscreen, setDesktopFullscreen] = useState(false);
+  const [remoteDraft, setRemoteDraft] = useState<RemoteDraft>();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeChoice>(readInitialTheme);
@@ -71,10 +109,44 @@ export function App() {
   const [toast, setToast] = useState('');
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const chatBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const codexBackHandlerRef = useRef<(() => boolean) | null>(null);
 
   const registerChatBackHandler = useCallback((fn: () => boolean) => {
     chatBackHandlerRef.current = fn;
   }, []);
+
+  const registerCodexBackHandler = useCallback((fn: () => boolean) => {
+    codexBackHandlerRef.current = fn;
+  }, []);
+
+  const switchTab = (next: Tab) => {
+    setDesktopFullscreen(false);
+    setActiveTab(next);
+    // A reload can return to either chat without opening remote desktop automatically.
+    if (next !== 'desktop') {
+      setRemoteDraft(undefined);
+      try {
+        sessionStorage.setItem('agypocket-workbench', next);
+      } catch { /* Some WebViews disable storage. */ }
+    }
+  };
+
+  useDesktopSelection('shell', (_, tab) => {
+    setSettingsOpen(false);
+    setManualOpen(false);
+    setModelPickerOpen(false);
+    switchTab(tab);
+    return true;
+  });
+
+  useLayoutEffect(() => {
+    const system = window.matchMedia('(prefers-color-scheme: dark)');
+    const syncColor = () => syncTheme(theme, system.matches);
+    syncColor();
+    if (theme !== 'light dark') return;
+    system.addEventListener?.('change', syncColor);
+    return () => system.removeEventListener?.('change', syncColor);
+  }, [theme]);
 
   useEffect(() => {
     applyDisplayPrefs(displayPrefs);
@@ -130,14 +202,27 @@ export function App() {
   const applyTheme = useCallback((next: ThemeChoice) => {
     setTheme(next);
     try {
-      localStorage.setItem('agypocket-color-scheme', next);
+      localStorage.setItem(THEME_KEY, next);
     } catch {
       // ignore
     }
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) meta.setAttribute('content', next);
-    document.documentElement.dataset.theme = next === 'light' ? 'light' : next === 'dark' ? 'dark' : 'system';
   }, []);
+
+  useEffect(() => {
+    const fromDesktop = (event: Event) => {
+      const choice: unknown = (event as CustomEvent).detail;
+      if (isTheme(choice)) applyTheme(choice);
+    };
+    const fromTab = (event: StorageEvent) => {
+      if (event.key === THEME_KEY) setTheme(isTheme(event.newValue) ? event.newValue : 'dark');
+    };
+    window.addEventListener('agypocket-native-theme', fromDesktop);
+    window.addEventListener('storage', fromTab);
+    return () => {
+      window.removeEventListener('agypocket-native-theme', fromDesktop);
+      window.removeEventListener('storage', fromTab);
+    };
+  }, [applyTheme]);
 
   const fetchModels = useCallback(async (force = false) => {
     setModelsLoading(true);
@@ -173,6 +258,7 @@ export function App() {
   }, []);
 
   const refreshAll = useCallback(async () => {
+    setConnectFailed(false);
     try {
       const st = await api.authStatus();
       setAuth(st);
@@ -184,15 +270,47 @@ export function App() {
         setProjects(cfg.projects?.projects || []);
         setBoundProjectId(cfg.projects?.bound_project_id || '');
         fetchModels(false);
+      } else {
+        setCodexPending(0);
+        setPendingApprovals([]);
+        setDesktopFullscreen(false);
+        setRemoteDraft(undefined);
+        setActiveTab(lastWorkbench());
       }
     } catch {
-      // keep retrying or display error state
+      setConnectFailed(true);
     }
   }, [fetchModels]);
 
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) { setLinks([]); return; }
+    let stopped = false;
+    let busy = false;
+    const load = async () => {
+      if (document.hidden || busy) return;
+      busy = true;
+      try {
+        const result = await agentApi.list();
+        if (!stopped && Array.isArray(result?.agents)) {
+          setLinks(result.agents);
+          if (!result.agents.length) setActiveTab(tab => tab === 'agents' ? 'chat' : tab);
+        }
+      } catch { /* Older gateways can keep serving the built-in tabs. */ }
+      finally { busy = false; }
+    };
+    void load();
+    const timer = window.setInterval(load, 15000);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, [auth?.authenticated]);
 
   // Sliding session renewal on foreground resume and every 30 minutes
   useEffect(() => {
@@ -219,14 +337,17 @@ export function App() {
   useEffect(() => {
     const win = window as unknown as { __agyPocketHandleBack?: () => 'handled' | 'exit' };
     win.__agyPocketHandleBack = () => {
-      if (chatBackHandlerRef.current && chatBackHandlerRef.current()) {
+      const questionClose = document.querySelector<HTMLButtonElement>('[data-codex-inbox] dialog[open] header .cx-icon');
+      if (questionClose) {
+        questionClose.click();
         return 'handled';
       }
       if (manualOpen) {
         setManualOpen(false);
         return 'handled';
       }
-      if (modelPickerOpen) {
+      if (!auth?.authenticated) return 'exit';
+      if (activeTab === 'chat' && modelPickerOpen) {
         setModelPickerOpen(false);
         return 'handled';
       }
@@ -234,7 +355,9 @@ export function App() {
         setSettingsOpen(false);
         return 'handled';
       }
-      if (desktopFullscreen) {
+      if (activeTab === 'chat' && chatBackHandlerRef.current?.()) return 'handled';
+      if (activeTab === 'codex' && settings?.codex_enabled !== false && codexBackHandlerRef.current?.()) return 'handled';
+      if (activeTab === 'desktop' && desktopFullscreen) {
         setDesktopFullscreen(false);
         return 'handled';
       }
@@ -243,7 +366,7 @@ export function App() {
     return () => {
       delete win.__agyPocketHandleBack;
     };
-  }, [manualOpen, modelPickerOpen, settingsOpen, desktopFullscreen]);
+  }, [auth?.authenticated, activeTab, manualOpen, modelPickerOpen, settingsOpen, desktopFullscreen, settings?.codex_enabled]);
 
   const handleCyclePermission = async () => {
     if (!settings) return;
@@ -297,8 +420,14 @@ export function App() {
 
   if (!auth) {
     return (
-      <div className="h-[100dvh] obsidian-bg flex items-center justify-center text-sm opacity-75">
-        正在连接 AgyPocket...
+      <div className="pocket-connecting" role="status">
+        <PocketMark />
+        <span>{connectFailed ? '无法连接电脑，请检查 AgyPocket 是否在线' : '正在连接 AgyPocket…'}</span>
+        {connectFailed && (
+          <button type="button" className="pocket-action" onClick={refreshAll}>
+            <RotateCw size={16} /> 重试连接
+          </button>
+        )}
       </div>
     );
   }
@@ -313,88 +442,69 @@ export function App() {
   }
 
   const isRemoteFullscreen = activeTab === 'desktop' && desktopFullscreen;
+  const codexDisabled = settings?.codex_enabled === false;
+  const counts = { chat: pendingApprovals.length, codex: codexDisabled ? 0 : codexPending, desktop: 0, agents: 0 };
+  const visibleTabs = TABS.filter(t => t.id !== 'agents' || links.length > 0);
+  const alerts = TABS.filter(({ id }) => id !== activeTab && counts[id] > 0);
 
   return (
-    <div className="h-[100dvh] obsidian-bg flex flex-col overflow-hidden">
-      {/* Top Navigation Bar (hidden during DesktopRemote fullscreen) */}
+    <div className="pocket-shell h-[100dvh] obsidian-bg flex flex-col overflow-hidden">
       {!isRemoteFullscreen && (
-        <header className="px-3 pt-[max(0.35rem,env(safe-area-inset-top))] pb-1.5 border-b border-white/10 glass-panel flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-xl bg-gradient-to-br from-sky-500/35 to-violet-500/35 border border-white/15 flex items-center justify-center font-bold text-xs text-sky-200">
-              A
+        <>
+          <header className="pocket-header">
+            <div className="pocket-brand" aria-label="AgyPocket">
+              <PocketMark />
+              <span>AgyPocket</span>
             </div>
-            <span className="font-bold text-sm tracking-tight hidden sm:inline">AgyPocket</span>
-          </div>
-
-          {/* Tab Switcher */}
-          <nav className="flex items-center p-0.5 rounded-2xl bg-black/25 border border-white/10" aria-label="主界面切换">
+            <nav className="pocket-tabs" data-extended={links.length > 0} aria-label="主界面切换">
+              {visibleTabs.map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={activeTab === id}
+                  aria-controls={`workspace-${id}`}
+                  onClick={() => switchTab(id)}
+                >
+                  <Icon size={17} aria-hidden="true" />
+                  <span>{label}</span>
+                  {counts[id] > 0 && (
+                    <span className="pocket-badge" aria-label={`${counts[id]} 项待审批`}>
+                      {counts[id] > 9 ? '9+' : counts[id]}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </nav>
             <button
               type="button"
-              onClick={() => {
-                setDesktopFullscreen(false);
-                setActiveTab('chat');
-              }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 transition relative ${
-                activeTab === 'chat' ? 'bg-sky-500/25 text-sky-200 shadow-sm' : 'opacity-70 hover:opacity-100'
-              }`}
+              onClick={() => setSettingsOpen(true)}
+              className="pocket-settings"
+              aria-label="打开设置"
             >
-              <MessageSquareCode className="w-3.5 h-3.5" />
-              <span>反重力工作台</span>
-              {pendingApprovals.length > 0 && activeTab !== 'chat' && (
-                <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-amber-500 text-black font-bold text-[10px]">
-                  {pendingApprovals.length}
-                </span>
-              )}
+              <Settings2 size={19} />
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('desktop')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
-                activeTab === 'desktop' ? 'bg-violet-500/25 text-violet-200 shadow-sm' : 'opacity-70 hover:opacity-100'
-              }`}
-            >
-              <MonitorSmartphone className="w-3.5 h-3.5" />
-              <span>电脑遥控</span>
-            </button>
-          </nav>
-
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="w-9 h-9 rounded-xl glass-panel hover:bg-white/10 flex items-center justify-center"
-            aria-label="打开设置"
-          >
-            <Settings2 className="w-4 h-4" />
-          </button>
-        </header>
+          </header>
+          {alerts.length > 0 && (
+            <div className="pocket-alerts" role="status">
+              {alerts.map(({ id, label }) => (
+                <button type="button" key={id} onClick={() => switchTab(id)}>
+                  <ShieldAlert size={16} />
+                  <strong>{label} · {counts[id]} 项待审批</strong>
+                  <span className="truncate">{id === 'chat' && pendingApprovals[0]?.summary}</span>
+                  <span>去审批</span>
+                  <ChevronRight size={15} />
+                </button>
+              ))}
+            </div>
+          )}
+        </>
       )}
 
-      {/* Cross-Tab Approval Alert Banner when user is on Tab 2 (non-fullscreen) */}
-      {activeTab === 'desktop' && !desktopFullscreen && pendingApprovals.length > 0 && (
-        <div className="px-3 py-1.5 bg-amber-500/20 border-b border-amber-400/40 flex items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 min-w-0">
-            <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0" />
-            <span className="truncate font-medium">
-              桌面版有 {pendingApprovals.length} 项工具操作等待你审批：{pendingApprovals[0].summary}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setDesktopFullscreen(false);
-              setActiveTab('chat');
-            }}
-            className="px-3 py-1 rounded-xl bg-amber-400 text-black font-semibold shrink-0"
-          >
-            去审批
-          </button>
-        </div>
-      )}
-
-      {/* Main Content (Keep ChatWorkbench mounted so WS & approvals stay live across tabs) */}
+      {/* Keep both providers subscribed while the user moves between workspaces. */}
       <main className="flex-1 min-h-0 flex flex-col">
-        <div className={activeTab === 'chat' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+        <div id="workspace-chat" className={activeTab === 'chat' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
           <ChatWorkbench
+            active={activeTab === 'chat'}
             permissionMode={settings?.default_permission_mode || 'auto'}
             approvalPolicy={settings?.approval_policy || 'remote_smart'}
             model={settings?.model || ''}
@@ -413,24 +523,61 @@ export function App() {
             onCycleApprovalPolicy={handleCycleApprovalPolicy}
             onRefreshProjects={refreshProjects}
             onPendingApprovalsChange={setPendingApprovals}
-            onSwitchToDesktop={() => setActiveTab('desktop')}
+            onSwitchToDesktop={() => switchTab('desktop')}
             onOpenSettings={() => setSettingsOpen(true)}
             onToast={showToast}
             registerBackHandler={registerChatBackHandler}
           />
         </div>
-        {activeTab === 'desktop' && (
-          <DesktopRemote
-            fullscreen={desktopFullscreen}
-            remotePrefs={remotePrefs}
-            onFullscreenChange={setDesktopFullscreen}
-            onToast={showToast}
-          />
-        )}
+        <div id="workspace-codex" className={activeTab === 'codex' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+          {codexDisabled ? (
+            <div className="pocket-connecting" role="status">
+              <SquareTerminal size={32} />
+              <span>电脑端已关闭 Codex 连接</span>
+              <button type="button" className="pocket-action" onClick={refreshAll}>
+                <RotateCw size={16} /> 刷新状态
+              </button>
+            </div>
+          ) : (settings || connectFailed) ? (
+            <CodexBoundary onFailure={() => {
+              codexBackHandlerRef.current = null;
+              setCodexPending(0);
+            }}>
+              <CodexWorkbench
+                key={auth.codex_cache_scope || 'memory'}
+                cache={codexCache}
+                active={activeTab === 'codex'}
+                quietQuestions={activeTab === 'desktop' || settingsOpen || modelPickerOpen || manualOpen}
+                onRemote={draft => { setRemoteDraft(draft); switchTab('desktop'); }}
+                onPendingChange={setCodexPending}
+                registerBackHandler={registerCodexBackHandler}
+                onToast={showToast}
+              />
+            </CodexBoundary>
+          ) : (
+            <div className="pocket-connecting" role="status">正在读取电脑端设置…</div>
+          )}
+        </div>
+        {links.length > 0 && <div id="workspace-agents" className={activeTab === 'agents' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+          <AgentWorkbench active={activeTab === 'agents'} links={links} toast={showToast} />
+        </div>}
+        <div id="workspace-desktop" className={activeTab === 'desktop' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+          {activeTab === 'desktop' && (
+            <DesktopRemote
+              codexDraft={remoteDraft}
+              fullscreen={desktopFullscreen}
+              remotePrefs={remotePrefs}
+              onChangeRemotePrefs={handleChangeRemotePrefs}
+              onFullscreenChange={setDesktopFullscreen}
+              onToast={showToast}
+            />
+          )}
+        </div>
       </main>
 
       <SettingsDrawer
         open={settingsOpen}
+        codexCache={codexDisabled ? undefined : codexCache}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
         permissionSpecs={permissionSpecs}
@@ -448,8 +595,7 @@ export function App() {
         onSettingsUpdated={setSettings}
         onRefreshBridge={refreshBridge}
         onOpenModelPicker={() => {
-          setDesktopFullscreen(false);
-          setActiveTab('chat');
+          switchTab('chat');
           setModelPickerOpen(true);
         }}
         onOpenManual={() => setManualOpen(true)}
@@ -462,7 +608,7 @@ export function App() {
       {toast && (
         <div
           role="status"
-          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full glass-elevated prism-border text-xs font-medium shadow-xl pointer-events-none"
+          className="pocket-toast"
         >
           {toast}
         </div>

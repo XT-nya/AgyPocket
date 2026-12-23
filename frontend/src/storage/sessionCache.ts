@@ -31,11 +31,12 @@ function readFallbackMap(): Record<string, SessionDetail> {
   }
 }
 
-function writeFallbackMap(map: Record<string, SessionDetail>) {
+function writeFallbackMap(map: Record<string, SessionDetail>): boolean {
   try {
     localStorage.setItem(FALLBACK_KEY, JSON.stringify(map));
+    return true;
   } catch {
-    // ignore quota exceeded
+    return false;
   }
 }
 
@@ -67,8 +68,8 @@ export async function getCachedSession(id: string): Promise<SessionDetail | null
   }
 }
 
-export async function putCachedSessions(sessions: SessionDetail[]): Promise<void> {
-  if (!sessions.length) return;
+export async function putCachedSessions(sessions: SessionDetail[]): Promise<boolean> {
+  if (!sessions.length) return true;
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
@@ -79,15 +80,17 @@ export async function putCachedSessions(sessions: SessionDetail[]): Promise<void
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
+    return true;
   } catch {
     const map = readFallbackMap();
     for (const s of sessions) map[s.id] = s;
-    writeFallbackMap(map);
+    return writeFallbackMap(map);
   }
 }
 
-export async function putCachedSession(session: SessionDetail): Promise<void> {
+export async function putCachedSession(session: SessionDetail): Promise<boolean> {
   return putCachedSessions([session]);
 }
 
@@ -107,8 +110,8 @@ export async function removeCachedSession(id: string): Promise<void> {
   }
 }
 
-export async function getCachedFingerprintMap(): Promise<Record<string, string>> {
-  const all = await getAllCachedSessions();
+export async function getCachedFingerprintMap(cached?: SessionDetail[]): Promise<Record<string, string>> {
+  const all = cached ?? await getAllCachedSessions();
   const fpMap: Record<string, string> = {};
   for (const s of all) {
     if (s.agy_conversation_id && s.sync_fingerprint) {
